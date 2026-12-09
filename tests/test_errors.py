@@ -49,7 +49,7 @@ def test_schema_mismatch_message() -> None:
     err = SchemaMismatchError(
         "trans", column="amount", expected="decimal128(12, 2)", actual="double"
     )
-    assert str(err) == "trans.amount: ожидался тип decimal128(12, 2), в источнике double"
+    assert str(err) == "trans.amount: в реестре decimal128(12, 2), в источнике double"
     assert err.table == "trans"
 
 

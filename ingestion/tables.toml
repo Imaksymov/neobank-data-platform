@@ -1,0 +1,147 @@
+# Реестр таблиц загрузчика. Шаг D недели 4.
+#
+# Схемы заданы явно и зеркалят источник точно: тип Arrow определяется
+# этим договором, а не тем, какие строки попали в чанк. Без явной схемы
+# pyarrow на тех же данных выдал разные типы для разных чанков одной
+# таблицы (amount: decimal(7,2) в чанках 1–9 и decimal(5,2) в 10–11),
+# а pandas превратил деньги во float и исказил 28% значений.
+#
+# Решения (зафиксированы автором проекта):
+#   integer      -> int32           точно как int4 в источнике
+#   numeric(p,s) -> decimal(p,s)    точно, включая проценты в district
+#   char(n), text -> string
+#   date         -> date
+#   NOT NULL источника -> nullable = false: NULL там значит сломанный
+#   источник, и загрузка падает, а не тащит его дальше.
+#
+# Расширение типа в источнике (int4 -> bigint, numeric(12,2) -> (14,2))
+# даёт SchemaMismatchError: такое изменение должен заметить человек.
+#
+# Формат TOML, а не YAML: YAML типизирует неявно (12.60 без кавычек
+# станет float, NO — false), то есть повторяет урок этой недели в
+# конфиге. Парсер TOML — в стандартной библиотеке.
+#
+# client_pii здесь нет и быть не может: у роли загрузчика нет на неё
+# прав, и регистрация упала бы с permission denied.
+
+[[tables]]
+source = "berka"
+table = "district"
+mode = "full"
+primary_key = ["a1"]
+columns = [
+  { name = "a1", type = "int32", nullable = false },
+  { name = "a2", type = "string", nullable = false },
+  { name = "a3", type = "string", nullable = false },
+  { name = "a4", type = "int32", nullable = false },
+  { name = "a5", type = "int32", nullable = false },
+  { name = "a6", type = "int32", nullable = false },
+  { name = "a7", type = "int32", nullable = false },
+  { name = "a8", type = "int32", nullable = false },
+  { name = "a9", type = "int32", nullable = false },
+  { name = "a10", type = "decimal", precision = 5, scale = 1, nullable = false },
+  { name = "a11", type = "int32", nullable = false },
+  { name = "a12", type = "decimal", precision = 5, scale = 2, nullable = true },
+  { name = "a13", type = "decimal", precision = 5, scale = 2, nullable = false },
+  { name = "a14", type = "int32", nullable = false },
+  { name = "a15", type = "int32", nullable = true },
+  { name = "a16", type = "int32", nullable = false },
+]
+
+[[tables]]
+source = "berka"
+table = "client"
+mode = "full"
+primary_key = ["client_id"]
+columns = [
+  { name = "client_id", type = "int32", nullable = false },
+  { name = "birth_number", type = "string", nullable = false },
+  { name = "district_id", type = "int32", nullable = false },
+]
+
+[[tables]]
+source = "berka"
+table = "account"
+mode = "full"
+primary_key = ["account_id"]
+columns = [
+  { name = "account_id", type = "int32", nullable = false },
+  { name = "district_id", type = "int32", nullable = false },
+  { name = "frequency", type = "string", nullable = false },
+  { name = "date", type = "date", nullable = false },
+]
+
+[[tables]]
+source = "berka"
+table = "disp"
+mode = "full"
+primary_key = ["disp_id"]
+columns = [
+  { name = "disp_id", type = "int32", nullable = false },
+  { name = "client_id", type = "int32", nullable = false },
+  { name = "account_id", type = "int32", nullable = false },
+  { name = "type", type = "string", nullable = false },
+]
+
+[[tables]]
+source = "berka"
+table = "card"
+mode = "full"
+primary_key = ["card_id"]
+columns = [
+  { name = "card_id", type = "int32", nullable = false },
+  { name = "disp_id", type = "int32", nullable = false },
+  { name = "type", type = "string", nullable = false },
+  { name = "issued", type = "date", nullable = false },
+]
+
+[[tables]]
+source = "berka"
+table = "loan"
+mode = "full"
+primary_key = ["loan_id"]
+money_columns = ["amount", "payments"]
+columns = [
+  { name = "loan_id", type = "int32", nullable = false },
+  { name = "account_id", type = "int32", nullable = false },
+  { name = "date", type = "date", nullable = false },
+  { name = "amount", type = "decimal", precision = 12, scale = 2, nullable = false },
+  { name = "duration", type = "int32", nullable = false },
+  { name = "payments", type = "decimal", precision = 12, scale = 2, nullable = false },
+  { name = "status", type = "string", nullable = false },
+]
+
+[[tables]]
+source = "berka"
+table = "order"
+mode = "full"
+primary_key = ["order_id"]
+money_columns = ["amount"]
+columns = [
+  { name = "order_id", type = "int32", nullable = false },
+  { name = "account_id", type = "int32", nullable = false },
+  { name = "bank_to", type = "string", nullable = false },
+  { name = "account_to", type = "string", nullable = false },
+  { name = "amount", type = "decimal", precision = 12, scale = 2, nullable = false },
+  { name = "k_symbol", type = "string", nullable = true },
+]
+
+[[tables]]
+source = "berka"
+table = "trans"
+mode = "incremental"
+primary_key = ["trans_id"]
+watermark_column = "date"
+money_columns = ["amount", "balance"]
+columns = [
+  { name = "trans_id", type = "int32", nullable = false },
+  { name = "account_id", type = "int32", nullable = false },
+  { name = "date", type = "date", nullable = false },
+  { name = "type", type = "string", nullable = false },
+  { name = "operation", type = "string", nullable = true },
+  { name = "amount", type = "decimal", precision = 12, scale = 2, nullable = false },
+  { name = "balance", type = "decimal", precision = 12, scale = 2, nullable = false },
+  { name = "k_symbol", type = "string", nullable = true },
+  { name = "bank", type = "string", nullable = true },
+  { name = "account", type = "string", nullable = true },
+]

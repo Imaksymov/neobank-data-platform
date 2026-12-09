@@ -44,6 +44,14 @@ class SourceDbSettings(BaseSettings):
     host: str = Field(default="localhost", validation_alias="POSTGRES_HOST")
     port: int = Field(default=5432, validation_alias="POSTGRES_PORT")
     dbname: str = Field(default="neobank", validation_alias="POSTGRES_DB")
+    # Физическая схема источника. Конфигурацией, а не константой: тесты
+    # подменяют источник одноразовой копией, не трогая berka, которая
+    # проверена контрольными суммами (спецификация, раздел 15).
+    db_schema: str = Field(
+        default="berka",
+        pattern=r"^[a-z_][a-z0-9_]*$",
+        validation_alias="INGESTION_SOURCE_SCHEMA",
+    )
     user: str = Field(default="ingestion_loader", validation_alias="INGESTION_DB_USER")
     password: SecretStr = Field(
         default=SecretStr("ingestion_loader_local_only"),
