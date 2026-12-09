@@ -165,6 +165,13 @@ N дней. Аналог `remove_orphan_files` в Iceberg.
 
 Все таблицы — в схеме `meta`, рядом с `meta.date_shift`.
 
+> **Действующий DDL — `infra/sql/008_ingestion_meta.sql`; при расхождении
+> верен он.** SQL ниже — иллюстрация к решениям. Линтер SQL внутри
+> markdown не проверяет: эти имена колонок (`source`, `trigger`, `mode`)
+> изначально были ключевыми словами и нашлись, только когда DDL лёг в
+> файл и прошёл через `sqlfluff`. Плюс в файле инварианты продублированы
+> ограничениями `CHECK`.
+
 > **Решение.** Три таблицы и представление вместо одной таблицы
 > `_ingestion_state`. **[отступление от плана]**
 > **Альтернатива.** Одна изменяемая строка состояния на таблицу.
@@ -178,8 +185,8 @@ N дней. Аналог `remove_orphan_files` в Iceberg.
 -- один запуск = один источник
 create table meta.ingestion_run (
     run_id uuid primary key,
-    source text not null,
-    trigger text not null,          -- manual | scheduled | backfill
+    source_name text not null,
+    triggered_by text not null,     -- manual | scheduled | backfill
     code_version text not null,     -- git sha: каким кодом получены данные
     started_at timestamptz not null default now(),
     finished_at timestamptz,
@@ -194,7 +201,7 @@ create table meta.ingestion_run (
 create table meta.ingestion_table_load (
     run_id uuid not null references meta.ingestion_run (run_id),
     table_name text not null,
-    mode text not null,             -- full | incremental | backfill
+    load_mode text not null,        -- full | incremental | backfill
     window_start date,              -- включительно; null = без нижней границы
     window_end date,                -- включительно; null = таблица без дат
     rows_extracted bigint,
@@ -219,7 +226,7 @@ create table meta.ingestion_file (
 -- состояние выводится, а не хранится
 create view meta.ingestion_state as
 select
-    r.source,
+    r.source_name,
     tl.table_name,
     max(tl.window_end) as watermark,
     max(r.finished_at) as last_committed_at,
@@ -229,7 +236,7 @@ inner join meta.ingestion_run as r on tl.run_id = r.run_id
 where
     r.status = 'succeeded'
     and tl.status = 'succeeded'
-group by r.source, tl.table_name;
+group by r.source_name, tl.table_name;
 ```
 
 > **Важно.** Оба условия в `where` нужны, хотя по протоколу второе
