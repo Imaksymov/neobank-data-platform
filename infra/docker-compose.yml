@@ -19,7 +19,13 @@ services:
       retries: 10
 
   minio:
-    image: minio/minio:latest
+    # Silo — форк MinIO от сообщества (AGPL, github.com/pgsty/silo): тот же
+    # код, S3 API, политики и mc. MinIO удалил свои образы и с Docker Hub,
+    # и с Quay (проверено 2026-12-14: pull access denied / 401), а прежний
+    # minio/minio:latest работал только из локального кэша. Тег закреплён:
+    # :latest от единственного поставщика однажды просто исчезает.
+    # Обновление тега — осознанное, с прогоном интеграционных тестов.
+    image: &silo pgsty/silo:RELEASE.2026-11-12T00-00-00Z
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
@@ -36,7 +42,8 @@ services:
       retries: 10
 
   minio-init:
-    image: minio/mc:latest
+    # mc входит в тот же образ — одна сторонняя зависимость вместо двух.
+    image: *silo
     depends_on:
       minio:
         condition: service_healthy
