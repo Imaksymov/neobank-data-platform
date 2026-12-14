@@ -72,5 +72,5 @@ warn_required_dynamic_aliases = true
 addopts = "-q --strict-markers --cov=ingestion --cov-report=term-missing"
 testpaths = ["tests"]
 markers = [
-    "integration: нужен настоящий Postgres (make up); в CI — сервис-контейнер",
+    "integration: нужны настоящие Postgres и MinIO (make up); в CI поднимаются в workflow",
 ]
