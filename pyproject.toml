@@ -69,5 +69,8 @@ init_typed = true
 warn_required_dynamic_aliases = true
 
 [tool.pytest.ini_options]
-addopts = "-q --cov=ingestion --cov-report=term-missing"
+addopts = "-q --strict-markers --cov=ingestion --cov-report=term-missing"
 testpaths = ["tests"]
+markers = [
+    "integration: нужен настоящий Postgres (make up); в CI — сервис-контейнер",
+]
