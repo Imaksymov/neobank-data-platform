@@ -43,13 +43,50 @@ services:
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
-    entrypoint: >
-      /bin/sh -c "
-      mc alias set local http://minio:9000 \"$$MINIO_ROOT_USER\" \"$$MINIO_ROOT_PASSWORD\" &&
-      mc mb --ignore-existing local/raw &&
-      mc mb --ignore-existing local/staging &&
-      mc mb --ignore-existing local/curated
-      "
+      INGESTION_S3_ACCESS_KEY: ${INGESTION_S3_ACCESS_KEY:-ingestion_loader}
+      INGESTION_S3_SECRET_KEY: ${INGESTION_S3_SECRET_KEY:-ingestion_loader_local_only}
+    # Скрипт идемпотентен: выполняется при каждом up и приводит MinIO к
+    # описанному состоянию, а не падает на уже созданном.
+    #
+    # Пользователь загрузчика — спецификация, раздел 13: запись только в
+    # raw. DeleteObject не выдан: озеро только дополняется (раздел 4),
+    # сирот удаляет отдельная зачистка. Запретить перезапись IAM не умеет —
+    # PutObject даёт и создание, и замену; от неё защищает run_id в пути.
+    # raw (без /*) — сам бакет, для листинга; raw/* — объекты в нём.
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing local/raw
+        mc mb --ignore-existing local/staging
+        mc mb --ignore-existing local/curated
+
+        cat > /tmp/raw-writer.json <<'JSON'
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+              "Resource": ["arn:aws:s3:::raw"]
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "s3:PutObject",
+                "s3:GetObject",
+                "s3:AbortMultipartUpload",
+                "s3:ListMultipartUploadParts"
+              ],
+              "Resource": ["arn:aws:s3:::raw/*"]
+            }
+          ]
+        }
+        JSON
+        mc admin policy create local raw-writer /tmp/raw-writer.json
+        mc admin user add local "$$INGESTION_S3_ACCESS_KEY" "$$INGESTION_S3_SECRET_KEY"
+        mc admin policy attach local raw-writer --user "$$INGESTION_S3_ACCESS_KEY" \
+          || mc admin user info local "$$INGESTION_S3_ACCESS_KEY" | grep -q raw-writer
     restart: "no"
 
   metabase:

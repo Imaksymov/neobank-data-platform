@@ -75,7 +75,7 @@ class SourceDbSettings(BaseSettings):
 
 
 class LakeSettings(BaseSettings):
-    """Объектное хранилище (MinIO). Пользователь загрузчика — с недели 4."""
+    """Объектное хранилище (MinIO). Пользователя создаёт minio-init (политика raw-writer)."""
 
     model_config = _SETTINGS_CONFIG
 
