@@ -1,0 +1,74 @@
+"""Контрольные суммы двух сторон сверки (спецификация, разделы 2 и 3).
+
+Источник считает Postgres — SQL-запросом в том же снимке, что и
+извлечение. Озеро считает pyarrow — по файлам, прочитанным обратно из
+MinIO. Совпасть они обязаны до копейки.
+
+Состав: число строк, сумма каждой денежной колонки, min/max колонки
+водяного знака (у таблиц без него — None).
+
+Суммы приводятся к масштабу колонки с обеих сторон, включая пустой
+набор (0.00, а не NULL и не 0). В meta они лежат в jsonb строками, а CHECK
+ingestion_table_load_success_check сравнивает jsonb: для него "0" и
+"0.00" — разные значения, хотя Decimal считает их равными.
+"""
+
+from datetime import date
+from decimal import Decimal
+
+import psycopg
+import pyarrow as pa
+import pyarrow.compute as pc
+from psycopg import sql
+
+from ingestion.extract import window_filter
+from ingestion.models import Checksum, TableSpec
+
+
+def _quantize(value: Decimal | None, scale: int) -> Decimal:
+    return (value or Decimal(0)).quantize(Decimal(1).scaleb(-scale))
+
+
+def _scales(spec: TableSpec) -> dict[str, int]:
+    by_name = {c.name: c for c in spec.columns}
+    scales: dict[str, int] = {}
+    for name in spec.money_columns:
+        scale = by_name[name].scale
+        assert scale is not None  # TableSpec: денежная колонка — decimal
+        scales[name] = scale
+    return scales
+
+
+def source_checksum(
+    conn: psycopg.Connection, db_schema: str, spec: TableSpec, window_end: date | None
+) -> Checksum:
+    """Посчитано Postgres. Вызывать внутри того же snapshot, что и извлечение."""
+    scales = _scales(spec)
+    wm = spec.watermark_column
+    parts: list[sql.Composable] = [sql.SQL("count(*)")]
+    parts += [sql.SQL("sum({})").format(sql.Identifier(m)) for m in scales]
+    if wm is not None:
+        parts += [
+            sql.SQL("min({})").format(sql.Identifier(wm)),
+            sql.SQL("max({})").format(sql.Identifier(wm)),
+        ]
+    query = sql.SQL("select {} from {} where {}").format(
+        sql.SQL(", ").join(parts),
+        sql.Identifier(db_schema, spec.table),
+        window_filter(spec, window_end),
+    )
+    row = conn.execute(query).fetchone()
+    assert row is not None  # агрегат без group by всегда возвращает строку
+    sums = {m: _quantize(row[1 + i], s) for i, (m, s) in enumerate(scales.items())}
+    dates = row[1 + len(scales) :] if wm is not None else (None, None)
+    return Checksum(row_count=row[0], sums=sums, min_date=dates[0], max_date=dates[1])
+
+
+def lake_checksum(table: pa.Table, spec: TableSpec) -> Checksum:
+    """Посчитано pyarrow по данным, прочитанным из озера."""
+    sums = {m: _quantize(pc.sum(table.column(m)).as_py(), s) for m, s in _scales(spec).items()}
+    min_date = max_date = None
+    if spec.watermark_column is not None and table.num_rows:
+        column = table.column(spec.watermark_column)
+        min_date, max_date = pc.min(column).as_py(), pc.max(column).as_py()
+    return Checksum(row_count=table.num_rows, sums=sums, min_date=min_date, max_date=max_date)
