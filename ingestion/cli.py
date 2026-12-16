@@ -1,0 +1,121 @@
+"""Командная строка загрузчика: neobank-ingest.
+
+Коды выхода — интерфейс для оркестратора (неделя 29): он не читает
+логи, он смотрит на код выхода.
+
+    0   запуск зафиксирован
+    75  RetriableError — временный отказ, можно повторить (EX_TEMPFAIL)
+    1   FatalError или непонятная ошибка — не повторять, нужен человек
+    2   неверные аргументы
+
+Логи — в stderr, результат — в stdout: RUN=$(neobank-ingest load)
+получает чистый run_id.
+"""
+
+from typing import Annotated, Final, NoReturn
+
+import psycopg
+import typer
+from pydantic import ValidationError
+
+from ingestion.config import Settings, load_settings
+from ingestion.errors import FatalError, IngestionError, RetriableError
+from ingestion.log import configure_logging
+from ingestion.models import TableSpec
+from ingestion.registry import load_registry
+from ingestion.runner import run_load
+from ingestion.schema_check import check_source_schema
+
+EXIT_FATAL: Final = 1
+EXIT_USAGE: Final = 2
+EXIT_RETRIABLE: Final = 75
+
+app = typer.Typer(
+    help="Загрузчик NeoBank: источник → Parquet в MinIO (бакет raw).",
+    no_args_is_help=True,
+    # Трассировка на экран с подсветкой кода прячет главное — класс ошибки
+    # и её текст. Полная трассировка остаётся в логе.
+    pretty_exceptions_enable=False,
+)
+
+TablesOption = Annotated[
+    list[str] | None,
+    typer.Option("--table", "-t", help="Таблица реестра; можно несколько. По умолчанию — все."),
+]
+
+
+def _fail(message: str, code: int) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(code)
+
+
+def _settings() -> Settings:
+    try:
+        settings = load_settings()
+    except ValidationError as exc:
+        _fail(f"конфигурация: {exc}", EXIT_FATAL)
+    configure_logging(settings.loader.log_format)
+    return settings
+
+
+def _select(names: list[str] | None) -> list[TableSpec]:
+    try:
+        specs = list(load_registry())
+    except IngestionError as exc:
+        _fail(str(exc), EXIT_FATAL)
+    if not names:
+        return specs
+    known = {s.table for s in specs}
+    unknown = sorted(set(names) - known)
+    if unknown:
+        _fail(f"нет в реестре: {', '.join(unknown)}; есть: {', '.join(sorted(known))}", EXIT_USAGE)
+    # Порядок реестра, а не порядок аргументов: справочники раньше фактов.
+    return [s for s in specs if s.table in names]
+
+
+@app.command()
+def tables() -> None:
+    """Показать реестр таблиц. Ничего не подключает."""
+    for spec in _select(None):
+        money = f"  деньги: {', '.join(spec.money_columns)}" if spec.money_columns else ""
+        typer.echo(f"{spec.table:<10} {spec.mode:<12} {len(spec.columns):>2} колонок{money}")
+
+
+@app.command()
+def check(table: TablesOption = None) -> None:
+    """Сверить схему источника с реестром, ничего не записывая.
+
+    В отличие от load не останавливается на первом расхождении:
+    показывает все сразу.
+    """
+    settings = _settings()
+    specs = _select(table)
+    problems = 0
+    try:
+        with psycopg.connect(settings.source.conninfo(), autocommit=True) as conn:
+            for spec in specs:
+                try:
+                    check_source_schema(conn, settings.source.db_schema, spec)
+                except FatalError as exc:
+                    problems += 1
+                    typer.echo(f"✗ {spec.table}: {exc}")
+                else:
+                    typer.echo(f"✓ {spec.table}")
+    except psycopg.OperationalError as exc:
+        _fail(f"Postgres недоступен: {exc}", EXIT_RETRIABLE)
+    if problems:
+        _fail(f"расхождений: {problems}", EXIT_FATAL)
+
+
+@app.command()
+def load(table: TablesOption = None) -> None:
+    """Загрузить таблицы одним запуском. В stdout — run_id."""
+    settings = _settings()
+    specs = _select(table)
+    try:
+        run_id = run_load(settings, specs)
+    except RetriableError as exc:
+        _fail(f"{type(exc).__name__}: {exc} — можно повторить", EXIT_RETRIABLE)
+    except FatalError as exc:
+        _fail(f"{type(exc).__name__}: {exc} — нужен разбор, не повторять", EXIT_FATAL)
+    typer.echo(run_id)

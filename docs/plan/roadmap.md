@@ -135,7 +135,7 @@
 **Сделать**
 1. Экстрактор Postgres чанками по 100k без загрузки в память.
 2. Запись в Parquet в MinIO, партиционирование `source/table/load_date`.
-3. Реестр таблиц `ingestion/tables.yml`, CLI на typer.
+3. Реестр таблиц `ingestion/tables.toml`, CLI на typer.
 4. Бенчмарк CSV vs Parquet+snappy vs Parquet+zstd.
 
 **V:** тест на точность типов — суммы после round-trip совпадают до копейки.

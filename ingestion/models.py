@@ -115,7 +115,7 @@ class ColumnSpec(BaseModel):
 
 
 class TableSpec(BaseModel):
-    """Описание таблицы для загрузки. Реестр — ingestion/tables.yml (неделя 4).
+    """Описание таблицы для загрузки. Реестр — ingestion/tables.toml.
 
     source — логическое имя источника: оно попадает в путь озера и в
     meta.ingestion_run.source. Физическая схема Postgres берётся из

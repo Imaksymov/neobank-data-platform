@@ -64,7 +64,7 @@ class SchemaMismatchError(FatalError):
         actual: str,
     ) -> None:
         super().__init__(
-            f"{table}.{column}: ожидался тип {expected}, в источнике {actual}",
+            f"{table}.{column}: в реестре {expected}, в источнике {actual}",
             table=table,
         )
         self.column = column

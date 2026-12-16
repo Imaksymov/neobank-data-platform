@@ -8,6 +8,26 @@ on:
 jobs:
   quality:
     runs-on: ubuntu-latest
+
+    # Postgres для интеграционных тестов (tests/integration). Тот же образ,
+    # что в compose. Сервис-контейнер стартует до checkout, поэтому
+    # монтировать infra/sql в docker-entrypoint-initdb.d нельзя — файлов ещё
+    # нет. Скрипты применяются отдельным шагом ниже.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: neobank
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d neobank"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - uses: actions/checkout@v4
 
@@ -48,5 +68,32 @@ jobs:
       - name: Validate docker compose
         run: docker compose -f infra/docker-compose.yml config --quiet
 
+      # Те же скрипты и в том же порядке, что выполняет docker-entrypoint
+      # на пустом томе: по имени файла, под суперпользователем, с остановкой
+      # на первой ошибке. Так CI заодно проверяет, что init-скрипты
+      # применяются на чистую базу.
+      - name: Apply init scripts
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+          PGDATABASE: neobank
+        run: |
+          for f in infra/sql/*.sql; do
+            echo "::group::$f"
+            psql -v ON_ERROR_STOP=1 -q -f "$f"
+            echo "::endgroup::"
+          done
+
+      # MinIO — через compose, а не сервис-контейнером: пользователь
+      # загрузчика и политика raw-writer описаны в minio-init, и CI должен
+      # проверять ровно их, а не копию, которая однажды разойдётся.
+      # run запускает minio по depends_on (дожидаясь healthy), выполняет
+      # minio-init и возвращает его код выхода; minio остаётся работать.
+      - name: Start MinIO
+        run: docker compose -f infra/docker-compose.yml run --rm minio-init
+
+      # CI=true выставляет сам GitHub: без базы интеграционные тесты здесь
+      # падают, а не пропускаются (tests/integration/conftest.py).
       - name: Tests
         run: uv run pytest
