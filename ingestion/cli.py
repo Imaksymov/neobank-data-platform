@@ -12,6 +12,7 @@
 получает чистый run_id.
 """
 
+from datetime import datetime
 from typing import Annotated, Final, NoReturn
 
 import psycopg
@@ -21,7 +22,7 @@ from pydantic import ValidationError
 from ingestion.config import Settings, load_settings
 from ingestion.errors import FatalError, IngestionError, RetriableError
 from ingestion.log import configure_logging
-from ingestion.models import TableSpec
+from ingestion.models import TableSpec, Window
 from ingestion.registry import load_registry
 from ingestion.runner import run_load
 from ingestion.schema_check import check_source_schema
@@ -107,13 +108,40 @@ def check(table: TablesOption = None) -> None:
         _fail(f"расхождений: {problems}", EXIT_FATAL)
 
 
+DateOption = Annotated[datetime | None, typer.Option(formats=["%Y-%m-%d"])]
+
+
 @app.command()
-def load(table: TablesOption = None) -> None:
-    """Загрузить таблицы одним запуском. В stdout — run_id."""
+def load(
+    table: TablesOption = None,
+    backfill_from: DateOption = None,
+    backfill_to: DateOption = None,
+) -> None:
+    """Загрузить таблицы одним запуском. В stdout — run_id.
+
+    Без --backfill-*: incremental-таблицы — от водяного знака с lookback.
+    С --backfill-to [и --backfill-from]: явное окно, только для
+    incremental-таблиц (-t trans). Водяной знак назад не откатывается.
+    """
+    backfill = None
+    if backfill_from is not None and backfill_to is None:
+        _fail("--backfill-from без --backfill-to: правая граница окна обязательна", EXIT_USAGE)
+    if backfill_to is not None:
+        try:
+            backfill = Window(
+                start=backfill_from.date() if backfill_from else None, end=backfill_to.date()
+            )
+        except ValidationError as exc:
+            _fail(f"окно backfill: {exc.errors()[0]['msg']}", EXIT_USAGE)
     settings = _settings()
     specs = _select(table)
     try:
-        run_id = run_load(settings, specs)
+        run_id = run_load(
+            settings,
+            specs,
+            backfill=backfill,
+            triggered_by="backfill" if backfill else "manual",
+        )
     except RetriableError as exc:
         _fail(f"{type(exc).__name__}: {exc} — можно повторить", EXIT_RETRIABLE)
     except FatalError as exc:

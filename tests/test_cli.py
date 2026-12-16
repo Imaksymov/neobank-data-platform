@@ -7,12 +7,14 @@
 
 import uuid
 from collections.abc import Callable
+from datetime import date
 
 import pytest
 from typer.testing import CliRunner
 
 from ingestion.cli import app
 from ingestion.errors import SchemaMismatchError, SourceUnavailableError, VerificationError
+from ingestion.models import Window
 
 runner = CliRunner()
 
@@ -103,3 +105,32 @@ def test_check_without_postgres_is_retriable() -> None:
     result = runner.invoke(app, ["check", "-t", "district"])
     assert result.exit_code == 75
     assert "Postgres недоступен" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        (["--backfill-from", "2020-01-01"], "правая граница окна обязательна"),
+        (["--backfill-from", "2020-02-01", "--backfill-to", "2020-01-01"], "позже"),
+    ],
+    ids=["from-without-to", "reversed"],
+)
+def test_bad_backfill_window_is_usage_error(args: list[str], match: str) -> None:
+    result = runner.invoke(app, ["load", "-t", "trans", *args])
+    assert result.exit_code == 2
+    assert match in result.stderr
+
+
+def test_backfill_window_reaches_run_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def run_load(*_args: object, **kwargs: object) -> uuid.UUID:
+        seen.update(kwargs)
+        return uuid.uuid4()
+
+    monkeypatch.setattr("ingestion.cli.run_load", run_load)
+    args = ["load", "-t", "trans", "--backfill-from", "2020-01-01", "--backfill-to", "2020-12-31"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0
+    assert seen["backfill"] == Window(start=date(2020, 1, 1), end=date(2020, 12, 31))
+    assert seen["triggered_by"] == "backfill"

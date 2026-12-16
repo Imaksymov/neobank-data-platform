@@ -18,6 +18,7 @@ from decimal import Decimal
 from typing import Any
 
 import psycopg
+import pyarrow.parquet as pq
 import pytest
 from psycopg import sql
 from pyarrow import fs
@@ -39,6 +40,7 @@ from ingestion.models import (
     LoadResult,
     Status,
     TableSpec,
+    Window,
 )
 from ingestion.registry import load_registry
 from ingestion.writer import WrittenFile
@@ -313,7 +315,7 @@ def test_commit_is_all_or_nothing(
 ) -> None:
     run_id = uuid.uuid4()
     register_run(loader_conn, run_id, test_source, "manual", "test")
-    start_table(loader_conn, run_id, "a", LoadMode.FULL, None)
+    start_table(loader_conn, run_id, "a", LoadMode.FULL, Window())
     # Сверка "a" сошлась — иначе её не пропустил бы уже CHECK базы, и тест
     # проверял бы его, а не атомарность фиксации.
     record_table(loader_conn, _result(run_id, "a", "1.00", "1.00"))
@@ -331,7 +333,7 @@ def test_database_refuses_success_without_matching_checksums(
     # AF-004: защита не держится на том, что код соблюдает инвариант.
     run_id = uuid.uuid4()
     register_run(loader_conn, run_id, test_source, "manual", "test")
-    start_table(loader_conn, run_id, "a", LoadMode.FULL, None)
+    start_table(loader_conn, run_id, "a", LoadMode.FULL, Window())
     mismatch = _result(run_id, "a", "1.00", "1.01")
     record_table(loader_conn, mismatch)
 
@@ -346,3 +348,140 @@ def test_database_refuses_success_without_matching_checksums(
     )
     with pytest.raises(ValueError, match="record_table не ставит succeeded"):
         record_table(loader_conn, ok)
+
+
+# --- окна и водяной знак (неделя 5) -----------------------------------------
+
+
+@pytest.fixture
+def trans_only(specs: list[TableSpec]) -> list[TableSpec]:
+    return [s for s in specs if s.table == "trans"]
+
+
+def window_of(conn: psycopg.Connection, run_id: uuid.UUID, table: str) -> tuple[Any, ...]:
+    row = conn.execute(
+        "select load_mode, window_start, window_end, rows_written, source_checksum, "
+        "lake_checksum, status from meta.ingestion_table_load "
+        "where run_id = %s and table_name = %s",
+        (run_id, table),
+    ).fetchone()
+    assert row is not None
+    return tuple(row)
+
+
+def trans_ids(conn: psycopg.Connection, lake: fs.S3FileSystem, run_id: uuid.UUID) -> set[int]:
+    ids: set[int] = set()
+    for table, key, _ in manifest(conn, run_id):
+        if table == "trans":
+            column = pq.read_table(f"raw/{key}", filesystem=lake, columns=["trans_id"])["trans_id"]
+            ids |= {v for v in column.to_pylist() if v is not None}
+    return ids
+
+
+def add_trans(conn: psycopg.Connection, schema: str, row: tuple[Any, ...]) -> None:
+    conn.execute(
+        sql.SQL(
+            "insert into {} (trans_id, account_id, date, type, amount, balance) "
+            "values (%s, 1, %s, 'PRIJEM', %s, %s)"
+        ).format(sql.Identifier(schema, "trans")),
+        row,
+    )
+
+
+def test_late_row_within_lookback_is_picked_up(
+    admin_conn: psycopg.Connection,
+    admin_lake: fs.S3FileSystem,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+) -> None:
+    # Тест 4 спецификации.
+    settings = load_settings()
+    runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=date(2022, 1, 1))
+    assert state(admin_conn, test_source) == {"trans": date(2021, 12, 31)}
+
+    # Строка «опоздала»: её дата — водяной знак минус день, а появилась она
+    # в источнике уже после первого запуска.
+    add_trans(admin_conn, source_copy, (5, date(2021, 12, 30), Decimal("7.77"), Decimal("7.77")))
+    second = runner.run_load(
+        settings, trans_only, key_prefix=key_prefix, load_date=date(2022, 1, 2)
+    )
+
+    mode, start, end, *_ = window_of(admin_conn, second, "trans")
+    assert (mode, start, end) == ("incremental", date(2021, 12, 29), date(2022, 1, 1))
+    assert 5 in trans_ids(admin_conn, admin_lake, second)
+    assert state(admin_conn, test_source) == {"trans": date(2022, 1, 1)}
+
+
+def test_backfill_of_old_window_does_not_roll_watermark_back(
+    admin_conn: psycopg.Connection,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+) -> None:
+    # Тест 10 спецификации: состояние — max(window_end), а не последнее окно.
+    settings = load_settings()
+    runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=date(2022, 1, 2))
+    assert state(admin_conn, test_source) == {"trans": date(2022, 1, 1)}
+
+    old = Window(start=date(2020, 1, 1), end=date(2020, 12, 31))
+    backfill = runner.run_load(
+        settings, trans_only, key_prefix=key_prefix, load_date=date(2022, 1, 3), backfill=old
+    )
+
+    assert window_of(admin_conn, backfill, "trans")[:3] == ("backfill", old.start, old.end)
+    assert runs(admin_conn, test_source)[-1][1] == "succeeded"
+    assert state(admin_conn, test_source) == {"trans": date(2022, 1, 1)}
+
+
+def test_failed_table_in_succeeded_run_does_not_move_watermark(
+    admin_conn: psycopg.Connection, test_source: str
+) -> None:
+    # Тест 12 спецификации: противоречие, которое мог бы оставить сломанный
+    # код, пишется в журнал напрямую. Представление не должно ему верить (AF-004).
+    proof = '{"row_count": 1, "sums": {}, "min_date": null, "max_date": null}'
+
+    def committed_run(table_status: str, window_end: date) -> None:
+        run_id = uuid.uuid4()
+        admin_conn.execute(
+            "insert into meta.ingestion_run (run_id, source_name, triggered_by, code_version, "
+            "status, finished_at) values (%s, %s, 'manual', 'test', 'succeeded', now())",
+            (run_id, test_source),
+        )
+        admin_conn.execute(
+            "insert into meta.ingestion_table_load (run_id, table_name, load_mode, window_start, "
+            "window_end, rows_extracted, rows_written, source_checksum, lake_checksum, status) "
+            "values (%s, 'trans', 'incremental', %s, %s, 1, 1, %s, %s, %s)",
+            (run_id, window_end, window_end, proof, proof, table_status),
+        )
+
+    committed_run("succeeded", date(2021, 1, 1))
+    committed_run("failed", date(2030, 1, 1))
+
+    assert state(admin_conn, test_source) == {"trans": date(2021, 1, 1)}
+
+
+def test_empty_window_commits_and_moves_watermark(
+    admin_conn: psycopg.Connection,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+) -> None:
+    # Самый частый случай для статичного источника: в окне нет строк.
+    # Водяной знак — граница окна, он двигается с календарём, а не с данными.
+    settings = load_settings()
+    runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=date(2023, 1, 1))
+    second = runner.run_load(
+        settings, trans_only, key_prefix=key_prefix, load_date=date(2023, 1, 5)
+    )
+
+    mode, start, end, rows, src, lake, status = window_of(admin_conn, second, "trans")
+    assert (mode, start, end) == ("incremental", date(2022, 12, 29), date(2023, 1, 4))
+    assert (rows, status) == (0, "succeeded")
+    assert src == lake
+    assert src["sums"] == {"amount": "0.00", "balance": "0.00"}
+    assert manifest(admin_conn, second) == []
+    assert state(admin_conn, test_source) == {"trans": date(2023, 1, 4)}

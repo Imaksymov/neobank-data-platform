@@ -20,7 +20,7 @@ from pyarrow import fs
 from ingestion.checksum import lake_checksum, source_checksum
 from ingestion.errors import ConfigError, VerificationError
 from ingestion.extract import extract_batches, snapshot
-from ingestion.models import TableSpec
+from ingestion.models import TableSpec, Window
 from ingestion.registry import load_registry
 from ingestion.writer import object_key, read_back, to_parquet_bytes, write_part
 
@@ -35,7 +35,7 @@ EDGE_ROWS: list[Row] = [
     (3, date(2021, 7, 1), Decimal("-0.01"), Decimal("0.00")),
     (4, date(2022, 1, 1), Decimal("500.00"), Decimal("1.00")),  # за окном
 ]
-WINDOW_END = date(2021, 12, 31)
+WINDOW = Window(end=date(2021, 12, 31))
 LOAD_DATE = date(2026, 12, 15)
 
 
@@ -76,7 +76,7 @@ def test_source_checksum_respects_window(
 ) -> None:
     trans_rows(EDGE_ROWS)
     with snapshot(loader_conn):
-        checksum = source_checksum(loader_conn, disposable_schema, trans, WINDOW_END)
+        checksum = source_checksum(loader_conn, disposable_schema, trans, WINDOW)
     assert checksum.row_count == 3
     assert checksum.sums == {"amount": Decimal("9999999999.99"), "balance": Decimal("12.59")}
     assert (checksum.min_date, checksum.max_date) == (date(2020, 1, 5), date(2021, 7, 1))
@@ -89,7 +89,7 @@ def test_source_checksum_of_empty_table(
     trans: TableSpec,
 ) -> None:
     with snapshot(loader_conn):
-        checksum = source_checksum(loader_conn, disposable_schema, trans, WINDOW_END)
+        checksum = source_checksum(loader_conn, disposable_schema, trans, WINDOW)
     assert checksum.row_count == 0
     assert {k: str(v) for k, v in checksum.sums.items()} == {"amount": "0.00", "balance": "0.00"}
 
@@ -108,8 +108,8 @@ def test_postgres_and_parquet_sums_match_to_the_cent(
     run_id = uuid.uuid4()
 
     with snapshot(loader_conn):
-        expected = source_checksum(loader_conn, disposable_schema, trans, WINDOW_END)
-        batches = extract_batches(loader_conn, disposable_schema, trans, 2, WINDOW_END)
+        expected = source_checksum(loader_conn, disposable_schema, trans, WINDOW)
+        batches = extract_batches(loader_conn, disposable_schema, trans, 2, WINDOW)
         written = [
             write_part(loader_lake, bucket, object_key(source, "trans", LOAD_DATE, run_id, n), b)
             for n, b in enumerate(batches)

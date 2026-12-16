@@ -17,10 +17,10 @@
 снимок открывает snapshot() явной транзакцией, а сверка схемы до неё
 не должна неявно начать транзакцию read committed.
 
-Не входит в неделю 4 (спецификация, раздел 16): advisory-блокировка и
-зачистка зависших running, окна от водяного знака, повторы через tenacity.
-Таблица incremental пока грузится как первый запуск при пустом
-состоянии — backfill всей истории по вчерашний день (раздел 6).
+Окна (раздел 8): full — без окна; incremental — от водяного знака с
+lookback по вчерашний день, при пустом состоянии — backfill всей истории;
+явный backfill — окно, заданное человеком. Планы всех таблиц считаются до
+регистрации запуска: неверный план ничего не оставляет в журнале.
 """
 
 import subprocess
@@ -42,13 +42,14 @@ from ingestion.journal import (
     add_file,
     commit_run,
     fail_run,
+    read_watermark,
     record_table,
     register_run,
     start_table,
 )
 from ingestion.lake import open_lake
 from ingestion.log import bind_run, get_logger, new_run_id
-from ingestion.models import LoadMode, LoadResult, Status, TableSpec
+from ingestion.models import LoadMode, LoadResult, Status, TableSpec, Window
 from ingestion.schema_check import check_source_schema
 from ingestion.writer import WrittenFile, object_key, read_back, write_part
 
@@ -77,15 +78,47 @@ def code_version() -> str:
     return f"{sha}-dirty" if dirty else sha
 
 
-def mode_and_window(spec: TableSpec, load_date: date) -> tuple[LoadMode, date | None]:
-    """full — без окна; incremental при пустом состоянии — backfill по вчера.
+Plan = tuple[LoadMode, Window]
 
-    Сегодняшний день не загружается: в живой системе он не завершён
-    (спецификация, раздел 8).
+
+def plan_window(
+    spec: TableSpec,
+    *,
+    load_date: date,
+    watermark: date | None,
+    lookback_days: int,
+    backfill: Window | None = None,
+) -> Plan:
+    """Режим и окно таблицы в этом запуске (спецификация, раздел 8).
+
+    window_start = watermark − lookback   (включительно: поздние данные)
+    window_end   = load_date − 1          (сегодня не завершён в живой системе)
+
+    Чистая функция: водяной знак читает вызывающий код.
     """
-    if spec.mode is LoadMode.INCREMENTAL:
-        return LoadMode.BACKFILL, load_date - timedelta(days=1)
-    return LoadMode.FULL, None
+    yesterday = load_date - timedelta(days=1)
+    if spec.mode is LoadMode.FULL:
+        if backfill is not None:
+            message = f"{spec.table}: backfill с окном — только для incremental, это full"
+            raise ConfigError(message)
+        return LoadMode.FULL, Window()
+
+    if backfill is not None:
+        if backfill.end is None or backfill.end > yesterday:
+            message = f"{spec.table}: правая граница backfill обязательна и не позже {yesterday}"
+            raise ConfigError(message)
+        return LoadMode.BACKFILL, backfill
+
+    if watermark is None:
+        return LoadMode.BACKFILL, Window(end=yesterday)
+
+    start = watermark - timedelta(days=lookback_days)
+    if start > yesterday:
+        # Водяной знак в будущем относительно load_date: часы отстают или
+        # журнал испорчен. Молча загрузить «пустое» окно было бы хуже.
+        message = f"{spec.table}: водяной знак {watermark} не согласуется с load_date {load_date}"
+        raise ConfigError(message)
+    return LoadMode.INCREMENTAL, Window(start=start, end=yesterday)
 
 
 def run_load(
@@ -95,8 +128,13 @@ def run_load(
     triggered_by: Trigger = "manual",
     key_prefix: str = "",
     load_date: date | None = None,
+    backfill: Window | None = None,
 ) -> UUID:
     """Загружает таблицы одного источника одним запуском. Возвращает run_id.
+
+    backfill — явное окно для incremental-таблиц: досыпка пропущенного или
+    повторная загрузка периода (раздел 9). Водяной знак он не откатит:
+    состояние — max(window_end).
 
     key_prefix — только для тестов: объекты под raw/_test_*/, а не рядом
     с настоящими данными.
@@ -119,17 +157,41 @@ def run_load(
     with src, meta:
         for spec in specs:
             check_source_schema(src, settings.source.db_schema, spec)
+        plans = {
+            spec.table: plan_window(
+                spec,
+                load_date=load_date,
+                watermark=read_watermark(meta, source, spec.table),
+                lookback_days=settings.loader.lookback_days,
+                backfill=backfill,
+            )
+            for spec in specs
+        }
 
         run_id = new_run_id()
         bind_run(run_id, source)
         register_run(meta, run_id, source, triggered_by, code_version())
-        log.info("run_registered", tables=[s.table for s in specs], load_date=str(load_date))
+        log.info(
+            "run_registered",
+            load_date=str(load_date),
+            plans={t: f"{m} {w.start}..{w.end}" for t, (m, w) in plans.items()},
+        )
 
         try:
             lake = open_lake(settings.lake)
             with snapshot(src):
                 for spec in specs:
-                    _load_table(src, meta, lake, settings, spec, run_id, load_date, key_prefix)
+                    _load_table(
+                        src,
+                        meta,
+                        lake,
+                        settings,
+                        spec,
+                        plans[spec.table],
+                        run_id,
+                        load_date,
+                        key_prefix,
+                    )
             commit_run(meta, run_id, [s.table for s in specs])
         except BaseException as exc:
             # BaseException: и Ctrl+C должен оставить failed, а не running.
@@ -154,21 +216,22 @@ def _load_table(
     lake: fs.S3FileSystem,
     settings: Settings,
     spec: TableSpec,
+    plan: Plan,
     run_id: UUID,
     load_date: date,
     key_prefix: str,
 ) -> None:
     log = get_logger()
     db_schema, bucket = settings.source.db_schema, settings.lake.bucket
-    mode, window_end = mode_and_window(spec, load_date)
+    mode, window = plan
 
     with structlog.contextvars.bound_contextvars(table=spec.table):
-        start_table(meta, run_id, spec.table, mode, window_end)
-        expected = source_checksum(src, db_schema, spec, window_end)
+        start_table(meta, run_id, spec.table, mode, window)
+        expected = source_checksum(src, db_schema, spec, window)
 
         written: list[WrittenFile] = []
         rows_extracted = 0
-        batches = extract_batches(src, db_schema, spec, settings.loader.chunk_size, window_end)
+        batches = extract_batches(src, db_schema, spec, settings.loader.chunk_size, window)
         for part, batch in enumerate(batches):
             rows_extracted += batch.num_rows
             key = key_prefix + object_key(spec.source, spec.table, load_date, run_id, part)
@@ -190,7 +253,8 @@ def _load_table(
                 table=spec.table,
                 mode=mode,
                 status=Status.RUNNING if verified else Status.FAILED,
-                window_end=window_end,
+                window_start=window.start,
+                window_end=window.end,
                 rows_extracted=rows_extracted,
                 rows_written=rows_written,
                 source_checksum=expected,

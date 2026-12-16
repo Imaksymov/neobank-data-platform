@@ -20,7 +20,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from ingestion.models import Checksum, LoadMode, LoadResult, Status
+from ingestion.models import Checksum, LoadMode, LoadResult, Status, Window
 from ingestion.writer import WrittenFile
 
 Trigger = Literal["manual", "scheduled", "backfill"]
@@ -46,17 +46,31 @@ def register_run(
     )
 
 
+def read_watermark(conn: psycopg.Connection, source: str, table: str) -> date | None:
+    """Водяной знак — выводится из журнала, а не хранится (раздел 5).
+
+    max(window_end) успешных загрузок: поздний бэкфилл старого окна его не
+    откатит. None — таблицу ещё ни разу не фиксировали.
+    """
+    row = conn.execute(
+        "select watermark from meta.ingestion_state where source_name = %s and table_name = %s",
+        (source, table),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
 def start_table(
     conn: psycopg.Connection,
     run_id: UUID,
     table: str,
     mode: LoadMode,
-    window_end: date | None,
+    window: Window,
 ) -> None:
     conn.execute(
-        "insert into meta.ingestion_table_load (run_id, table_name, load_mode, window_end, status) "
-        "values (%s, %s, %s, %s, %s)",
-        (run_id, table, mode, window_end, Status.RUNNING),
+        "insert into meta.ingestion_table_load "
+        "(run_id, table_name, load_mode, window_start, window_end, status) "
+        "values (%s, %s, %s, %s, %s, %s)",
+        (run_id, table, mode, window.start, window.end, Status.RUNNING),
     )
 
 
