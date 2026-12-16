@@ -11,6 +11,10 @@ trans в meta.ingestion_state. Строки журнала удаляет admin 
 """
 
 import hashlib
+import json
+import signal
+import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -22,10 +26,12 @@ from typing import Any
 import psycopg
 import pyarrow.parquet as pq
 import pytest
+import structlog
 from psycopg import sql
 from pyarrow import fs
 
 from ingestion import checksum, runner, writer
+from ingestion.committed import committed_files, read_committed
 from ingestion.config import Settings, load_settings
 from ingestion.errors import (
     ConfigError,
@@ -36,6 +42,7 @@ from ingestion.errors import (
     VerificationError,
 )
 from ingestion.journal import commit_run, record_table, register_run, start_table
+from ingestion.log import configure_logging
 from ingestion.models import (
     Checksum,
     ColumnSpec,
@@ -654,3 +661,145 @@ def test_lost_lock_session_cannot_commit(
     status_by_run = {r[0]: r[1:] for r in runs(admin_conn, test_source)}
     assert status_by_run[dead] == ("failed", "AbandonedRun")
     assert status_by_run[retry] == ("succeeded", None)
+
+
+# --- настоящее убийство процесса и идемпотентность (неделя 5) ----------------
+
+# Загрузчик в отдельном процессе; функция протокола point подменена на
+# SIGKILL себе. SIGKILL не перехватывается: ни except, ни finally — ни
+# одна строка Python после него не выполнится, fail_run тоже.
+_KILL_SCRIPT = """
+import os, signal, sys
+from datetime import date
+from ingestion import runner
+from ingestion.config import load_settings
+from ingestion.registry import load_registry
+
+point, source, prefix, load_date = sys.argv[1:5]
+setattr(runner, point, lambda *a, **k: os.kill(os.getpid(), signal.SIGKILL))
+spec = next(s for s in load_registry() if s.table == "trans")
+runner.run_load(
+    load_settings(),
+    [spec.model_copy(update={"source": source})],
+    key_prefix=prefix,
+    load_date=date.fromisoformat(load_date),
+)
+"""
+
+
+def run_and_kill(point: str, source: str, key_prefix: str) -> None:
+    proc = subprocess.run(
+        [sys.executable, "-c", _KILL_SCRIPT, point, source, key_prefix, LOAD_DATE.isoformat()],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == -signal.SIGKILL, proc.stderr[-2000:]
+
+
+def committed_trans_ids(
+    conn: psycopg.Connection, lake: fs.S3FileSystem, source: str, spec: TableSpec
+) -> list[int]:
+    keys = committed_files(conn, source, "trans")
+    column = read_committed(lake, "raw", spec, keys, ["trans_id"])["trans_id"]
+    return sorted(v for v in column.to_pylist() if v is not None)
+
+
+def test_kill_between_write_and_commit_loses_nothing_and_duplicates_nothing(
+    admin_conn: psycopg.Connection,
+    admin_lake: fs.S3FileSystem,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+) -> None:
+    # Тест 2 спецификации.
+    run_and_kill("commit_run", test_source, key_prefix)
+
+    [(dead, status, _)] = runs(admin_conn, test_source)
+    assert status == "running"
+    orphans = [key for _, key, _ in manifest(admin_conn, dead)]
+    assert len(orphans) == 2  # 3 строки окна, чанки по 2: файлы записаны
+    assert all(admin_lake.get_file_info(f"raw/{k}").type == fs.FileType.File for k in orphans)
+    assert state(admin_conn, test_source) == {}
+
+    retry = runner.run_load(load_settings(), trans_only, key_prefix=key_prefix, load_date=LOAD_DATE)
+    status_by_run = {r[0]: r[1:] for r in runs(admin_conn, test_source)}
+    assert status_by_run[dead] == ("failed", "AbandonedRun")
+    assert status_by_run[retry] == ("succeeded", None)
+
+    # Нет потерь, нет дублей: каждый trans_id окна — ровно один раз.
+    assert committed_trans_ids(admin_conn, admin_lake, test_source, trans_only[0]) == [1, 2, 3]
+    # Сироты есть в MinIO, но не в наборе.
+    visible = set(committed_files(admin_conn, test_source, "trans"))
+    assert not visible & set(orphans)
+    assert all(admin_lake.get_file_info(f"raw/{k}").type == fs.FileType.File for k in orphans)
+
+
+def test_kill_before_first_write_leaves_only_a_failed_run(
+    admin_conn: psycopg.Connection,
+    admin_lake: fs.S3FileSystem,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    lake_prefix: str,
+    test_source: str,
+) -> None:
+    # Тест 3 спецификации.
+    run_and_kill("write_part", test_source, key_prefix)
+
+    [(dead, status, _)] = runs(admin_conn, test_source)
+    assert status == "running"
+    assert manifest(admin_conn, dead) == []
+    assert admin_lake.get_file_info(lake_prefix).type == fs.FileType.NotFound
+
+    runner.run_load(load_settings(), trans_only, key_prefix=key_prefix, load_date=LOAD_DATE)
+    assert {r[0]: r[1:] for r in runs(admin_conn, test_source)}[dead] == ("failed", "AbandonedRun")
+
+
+def test_two_runs_without_source_changes_are_idempotent_by_key(
+    admin_conn: psycopg.Connection,
+    admin_lake: fs.S3FileSystem,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+) -> None:
+    # Тест 1 спецификации: инвариант — различные trans_id, а не строки.
+    settings, spec = load_settings(), trans_only[0]
+    runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=LOAD_DATE)
+    first = committed_trans_ids(admin_conn, admin_lake, test_source, spec)
+    runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=LOAD_DATE)
+    second = committed_trans_ids(admin_conn, admin_lake, test_source, spec)
+
+    assert sorted(set(first)) == sorted(set(second)) == [1, 2, 3]
+    # На уровне файлов запуск НЕ идемпотентен: lookback перечитал
+    # 2021-12-31 и дописал строку 3 ещё раз. Дедупликация — staging.
+    assert (len(first), len(second)) == (3, 4)
+
+
+def test_log_lines_of_a_run_never_carry_previous_run_id(
+    loader_conn: psycopg.Connection,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Регрессия: строка о зачистке несла run_id прошлого запуска процесса.
+    configure_logging("json")
+    try:
+        settings = load_settings()
+        first = runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=LOAD_DATE)
+        register_run(loader_conn, uuid.uuid4(), test_source, "manual", "test")  # «зависший»
+        capsys.readouterr()
+
+        second = runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=LOAD_DATE)
+        lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line]
+    finally:
+        structlog.reset_defaults()
+
+    assert "stale_runs_abandoned" in [line["event"] for line in lines]
+    assert {line.get("run_id") for line in lines} <= {None, str(second)}
+    assert str(first) not in {line.get("run_id") for line in lines}
