@@ -1,6 +1,8 @@
 """Протокол фиксации загрузки (спецификация, раздел 3).
 
-    сверка схемы всех таблиц        — до любой записи: отказ ничего не оставляет
+    advisory-блокировка источника   — не получена: выход без единой записи
+    зачистка зависших running       — под блокировкой их владельцы мертвы
+    сверка схемы всех таблиц        — до записи о запуске: отказ его не оставляет
     register_run (running)          — сразу зафиксирован: падение оставит след
     snapshot источника:
         по каждой таблице:
@@ -35,10 +37,16 @@ from pyarrow import fs
 
 from ingestion.checksum import lake_checksum, merge_checksums, source_checksum
 from ingestion.config import Settings
-from ingestion.errors import ConfigError, SourceUnavailableError, VerificationError
+from ingestion.errors import (
+    ConfigError,
+    LockNotAcquiredError,
+    SourceUnavailableError,
+    VerificationError,
+)
 from ingestion.extract import extract_batches, snapshot
 from ingestion.journal import (
     Trigger,
+    abandon_stale_runs,
     add_file,
     commit_run,
     fail_run,
@@ -46,6 +54,7 @@ from ingestion.journal import (
     record_table,
     register_run,
     start_table,
+    try_lock_source,
 )
 from ingestion.lake import open_lake
 from ingestion.log import bind_run, get_logger, new_run_id
@@ -146,15 +155,33 @@ def run_load(
     source = sources.pop()
     load_date = load_date or datetime.now(UTC).date()
     log = get_logger()
+    # Контекст лога — с чистого листа: до регистрации run_id ещё нет, и без
+    # очистки строки о блокировке и зачистке несли бы run_id прошлого запуска
+    # в этом процессе (оркестраторы переиспользуют рабочие процессы).
+    structlog.contextvars.clear_contextvars()
+    structlog.contextvars.bind_contextvars(source=source)
 
     try:
-        src = psycopg.connect(settings.source.conninfo(), autocommit=True)
-        meta = psycopg.connect(settings.source.conninfo(), autocommit=True)
+        # application_name — подпись в pg_stat_activity и pg_locks: кто держит
+        # блокировку и что делает, видно без расспросов.
+        src = psycopg.connect(
+            settings.source.conninfo(), autocommit=True, application_name="neobank-ingest:source"
+        )
+        meta = psycopg.connect(
+            settings.source.conninfo(), autocommit=True, application_name="neobank-ingest:meta"
+        )
     except psycopg.OperationalError as exc:
         message = f"Postgres недоступен: {exc}"
         raise SourceUnavailableError(message) from exc
 
     with src, meta:
+        if not try_lock_source(meta, source):
+            message = f"источник {source} уже грузит другой запуск"
+            raise LockNotAcquiredError(message)
+        stale = abandon_stale_runs(meta, source)
+        if stale:
+            log.warning("stale_runs_abandoned", runs=[str(r) for r in stale])
+
         for spec in specs:
             check_source_schema(src, settings.source.db_schema, spec)
         plans = {

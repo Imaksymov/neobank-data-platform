@@ -5,7 +5,8 @@
     IngestionError
     ├── RetriableError            временный отказ, безопасно повторить
     │   ├── SourceUnavailableError
-    │   └── StorageUnavailableError
+    │   ├── StorageUnavailableError
+    │   └── LockNotAcquiredError
     └── FatalError                нужен человек
         ├── ConfigError
         ├── SchemaMismatchError
@@ -37,6 +38,14 @@ class SourceUnavailableError(RetriableError):
 
 class StorageUnavailableError(RetriableError):
     """Объектное хранилище недоступно: 503, сетевой сбой."""
+
+
+class LockNotAcquiredError(RetriableError):
+    """Источник уже грузит другой запуск (спецификация, раздел 11).
+
+    Временный отказ: когда тот запуск закончится, повтор пройдёт. Запуск,
+    не получивший блокировку, не оставляет ни одной записи.
+    """
 
 
 class FatalError(IngestionError):

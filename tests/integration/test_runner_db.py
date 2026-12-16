@@ -11,8 +11,10 @@ trans в meta.ingestion_state. Строки журнала удаляет admin 
 """
 
 import hashlib
+import time
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 from typing import Any
@@ -27,7 +29,9 @@ from ingestion import checksum, runner, writer
 from ingestion.config import Settings, load_settings
 from ingestion.errors import (
     ConfigError,
+    LockNotAcquiredError,
     SchemaMismatchError,
+    SourceUnavailableError,
     StorageUnavailableError,
     VerificationError,
 )
@@ -485,3 +489,168 @@ def test_empty_window_commits_and_moves_watermark(
     assert src["sums"] == {"amount": "0.00", "balance": "0.00"}
     assert manifest(admin_conn, second) == []
     assert state(admin_conn, test_source) == {"trans": date(2023, 1, 4)}
+
+
+# --- блокировка и зачистка (неделя 5) ----------------------------------------
+
+
+def _key(source: str) -> str:
+    return f"neobank.ingestion:{source}"
+
+
+def lock_is_free(conn: psycopg.Connection, source: str) -> bool:
+    """Пробует взять блокировку источника и сразу отпускает её."""
+    row = conn.execute(
+        "select pg_try_advisory_lock(hashtextextended(%s, 0))", (_key(source),)
+    ).fetchone()
+    got = bool(row and row[0])
+    if got:
+        conn.execute("select pg_advisory_unlock(hashtextextended(%s, 0))", (_key(source),))
+    return got
+
+
+@contextmanager
+def lock_held_by_other_session(conn: psycopg.Connection, source: str) -> Iterator[None]:
+    conn.execute("select pg_advisory_lock(hashtextextended(%s, 0))", (_key(source),))
+    try:
+        yield
+    finally:
+        conn.execute("select pg_advisory_unlock(hashtextextended(%s, 0))", (_key(source),))
+
+
+def test_second_run_under_held_lock_writes_nothing(
+    admin_conn: psycopg.Connection,
+    admin_lake: fs.S3FileSystem,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    lake_prefix: str,
+    test_source: str,
+) -> None:
+    # Тест 8 спецификации.
+    with (
+        lock_held_by_other_session(admin_conn, test_source),
+        pytest.raises(LockNotAcquiredError, match="уже грузит другой запуск"),
+    ):
+        runner.run_load(load_settings(), trans_only, key_prefix=key_prefix, load_date=LOAD_DATE)
+
+    assert runs(admin_conn, test_source) == []
+    assert admin_lake.get_file_info(lake_prefix).type == fs.FileType.NotFound
+
+
+def test_stale_running_run_is_abandoned_by_next_run(
+    admin_conn: psycopg.Connection,
+    loader_conn: psycopg.Connection,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+) -> None:
+    # Тест 9 спецификации. Чужой источник при этом не трогается.
+    stale, foreign = uuid.uuid4(), uuid.uuid4()
+    foreign_source = f"{test_source}_foreign"
+    register_run(loader_conn, stale, test_source, "manual", "test")
+    start_table(loader_conn, stale, "trans", LoadMode.FULL, Window())
+    register_run(loader_conn, foreign, foreign_source, "manual", "test")
+    try:
+        new = runner.run_load(
+            load_settings(), trans_only, key_prefix=key_prefix, load_date=LOAD_DATE
+        )
+
+        status = {r[0]: r[1:] for r in runs(admin_conn, test_source)}
+        assert status[stale] == ("failed", "AbandonedRun")
+        assert status[new] == ("succeeded", None)
+        finished = admin_conn.execute(
+            "select finished_at is not null from meta.ingestion_run where run_id = %s", (stale,)
+        ).fetchone()
+        assert finished == (True,)
+        assert table_loads(admin_conn, stale)["trans"][0] == "failed"
+        assert runs(admin_conn, foreign_source) == [(foreign, "running", None)]
+    finally:
+        admin_conn.execute("delete from meta.ingestion_run where run_id = %s", (foreign,))
+
+
+def test_locks_of_different_sources_are_independent(
+    admin_conn: psycopg.Connection,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+) -> None:
+    with lock_held_by_other_session(admin_conn, f"{test_source}_foreign"):
+        run_id = runner.run_load(
+            load_settings(), trans_only, key_prefix=key_prefix, load_date=LOAD_DATE
+        )
+    assert runs(admin_conn, test_source) == [(run_id, "succeeded", None)]
+
+
+def test_lock_is_released_after_success_and_after_failure(
+    admin_conn: psycopg.Connection,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = load_settings()
+    runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=LOAD_DATE)
+    assert lock_is_free(admin_conn, test_source)
+
+    real = checksum.lake_checksum
+
+    def wrong(table: Any, spec: TableSpec) -> Checksum:
+        honest = real(table, spec)
+        return honest.model_copy(update={"row_count": honest.row_count + 1})
+
+    monkeypatch.setattr("ingestion.runner.lake_checksum", wrong)
+    with pytest.raises(VerificationError):
+        runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=LOAD_DATE)
+    assert lock_is_free(admin_conn, test_source)
+
+
+def test_lost_lock_session_cannot_commit(
+    admin_conn: psycopg.Connection,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Fencing: блокировка и журнал — одна сессия. Сессию с блокировкой убили
+    # посреди записи — снята блокировка, но и зафиксировать запуск нечем.
+    real = writer.write_part
+
+    def kill_meta_session(lake: Any, bucket: str, key: str, batch: Any) -> WrittenFile:
+        # Убивается именно сессия, держащая блокировку (pg_locks), а не
+        # «meta по имени»: иначе тест не отличил бы замок на отдельном
+        # соединении — там meta жива и запуск зафиксировался бы без замка.
+        holder = admin_conn.execute(
+            "select pid from pg_locks where locktype = 'advisory' and granted "
+            "and objid::bigint = (hashtextextended(%s, 0) & 4294967295)",
+            (_key(test_source),),
+        ).fetchone()
+        assert holder is not None, "блокировку никто не держит"
+        admin_conn.execute("select pg_terminate_backend(%s)", holder)
+        for _ in range(50):  # завершение асинхронное — дождаться
+            alive = admin_conn.execute(
+                "select count(*) from pg_stat_activity where pid = %s", holder
+            ).fetchone()
+            if alive == (0,):
+                break
+            time.sleep(0.05)
+        return real(lake, bucket, key, batch)
+
+    settings = load_settings()
+    monkeypatch.setattr("ingestion.runner.write_part", kill_meta_session)
+    with pytest.raises(SourceUnavailableError):
+        runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=LOAD_DATE)
+
+    [(dead, status, _)] = runs(admin_conn, test_source)
+    assert status == "running"  # failed записать было уже некуда
+    assert state(admin_conn, test_source) == {}
+
+    monkeypatch.undo()
+    retry = runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=LOAD_DATE)
+    status_by_run = {r[0]: r[1:] for r in runs(admin_conn, test_source)}
+    assert status_by_run[dead] == ("failed", "AbandonedRun")
+    assert status_by_run[retry] == ("succeeded", None)

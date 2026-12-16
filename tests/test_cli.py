@@ -13,7 +13,12 @@ import pytest
 from typer.testing import CliRunner
 
 from ingestion.cli import app
-from ingestion.errors import SchemaMismatchError, SourceUnavailableError, VerificationError
+from ingestion.errors import (
+    LockNotAcquiredError,
+    SchemaMismatchError,
+    SourceUnavailableError,
+    VerificationError,
+)
 from ingestion.models import Window
 
 runner = CliRunner()
@@ -64,6 +69,7 @@ def _raising(exc: Exception) -> Callable[..., uuid.UUID]:
     ("error", "code"),
     [
         (SourceUnavailableError("обрыв соединения"), 75),
+        (LockNotAcquiredError("источник berka уже грузит другой запуск"), 75),
         (VerificationError("trans", source={"a": 1}, lake={"a": 2}), 1),
         (
             SchemaMismatchError(
@@ -72,7 +78,7 @@ def _raising(exc: Exception) -> Callable[..., uuid.UUID]:
             1,
         ),
     ],
-    ids=["retriable", "verification", "schema"],
+    ids=["retriable", "lock-busy", "verification", "schema"],
 )
 def test_load_maps_errors_to_exit_codes(
     monkeypatch: pytest.MonkeyPatch, error: Exception, code: int
