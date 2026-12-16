@@ -14,6 +14,10 @@ dependencies = [
     "tenacity>=9.0",
 ]
 
+# uv sync ставит команду в .venv/bin: uv run neobank-ingest --help
+[project.scripts]
+neobank-ingest = "ingestion.cli:app"
+
 # Собираемый пакет, а не «виртуальный» проект. Без build-system uv ставит
 # зависимости, но сам пакет ingestion в .venv не устанавливает, и он
 # импортируется только при запуске из корня репозитория: pytest падал с
