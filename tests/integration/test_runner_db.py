@@ -29,8 +29,10 @@ import pytest
 import structlog
 from psycopg import sql
 from pyarrow import fs
+from typer.testing import CliRunner
 
 from ingestion import checksum, runner, writer
+from ingestion.cli import app
 from ingestion.committed import committed_files, read_committed
 from ingestion.config import Settings, load_settings
 from ingestion.errors import (
@@ -41,7 +43,13 @@ from ingestion.errors import (
     StorageUnavailableError,
     VerificationError,
 )
-from ingestion.journal import commit_run, record_table, register_run, start_table
+from ingestion.journal import (
+    commit_run,
+    read_watermark,
+    record_table,
+    register_run,
+    start_table,
+)
 from ingestion.log import configure_logging
 from ingestion.models import (
     Checksum,
@@ -53,6 +61,7 @@ from ingestion.models import (
     TableSpec,
     Window,
 )
+from ingestion.reconcile import DateMismatch, compare_counts, lake_counts, source_counts
 from ingestion.registry import load_registry
 from ingestion.writer import WrittenFile
 
@@ -803,3 +812,103 @@ def test_log_lines_of_a_run_never_carry_previous_run_id(
     assert "stale_runs_abandoned" in [line["event"] for line in lines]
     assert {line.get("run_id") for line in lines} <= {None, str(second)}
     assert str(first) not in {line.get("run_id") for line in lines}
+
+
+# --- сверка по датам: тест 5 спецификации (неделя 5) ------------------------
+
+LATE_DAY = date(2021, 12, 24)  # W − (lookback + 5) при W = 2021-12-31
+
+
+def date_mismatches(
+    conn: psycopg.Connection, lake: fs.S3FileSystem, schema: str, spec: TableSpec
+) -> list[DateMismatch]:
+    window = Window(end=read_watermark(conn, spec.source, spec.table))
+    return compare_counts(
+        source_counts(conn, schema, spec, window), lake_counts(conn, lake, "raw", spec, window)
+    )
+
+
+def load_then_late_row_then_increment(
+    settings: Settings,
+    admin_conn: psycopg.Connection,
+    schema: str,
+    specs: list[TableSpec],
+    key_prefix: str,
+) -> None:
+    runner.run_load(settings, specs, key_prefix=key_prefix, load_date=date(2022, 1, 1))
+    add_trans(admin_conn, schema, (6, LATE_DAY, Decimal("3.33"), Decimal("3.33")))
+    runner.run_load(settings, specs, key_prefix=key_prefix, load_date=date(2022, 1, 2))
+
+
+def test_late_row_beyond_lookback_is_missed_and_reconcile_finds_it(
+    admin_conn: psycopg.Connection,
+    loader_conn: psycopg.Connection,
+    loader_lake: fs.S3FileSystem,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+) -> None:
+    # Тест 5 спецификации: проверяется, что документированное ограничение
+    # реально существует и страховка на него срабатывает.
+    settings, spec = load_settings(), trans_only[0]
+    runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=date(2022, 1, 1))
+    # В источнике есть строка от 2022-01-01 — она за водяным знаком,
+    # её ещё не загружали, и это не расхождение.
+    assert date_mismatches(loader_conn, loader_lake, source_copy, spec) == []
+
+    add_trans(admin_conn, source_copy, (6, LATE_DAY, Decimal("3.33"), Decimal("3.33")))
+    runner.run_load(settings, trans_only, key_prefix=key_prefix, load_date=date(2022, 1, 2))
+
+    # Ограничение реально: окно 29.12–01.01 до 24.12 не дотянулось.
+    assert 6 not in committed_trans_ids(admin_conn, loader_lake, test_source, spec)
+    # Страховка срабатывает — ровно на одной дате. 29–31.12 перечитаны
+    # lookback и лежат в наборе дважды, но лишними не считаются.
+    assert date_mismatches(loader_conn, loader_lake, source_copy, spec) == [
+        DateMismatch(LATE_DAY, source_keys=1, lake_keys=0)
+    ]
+
+    runner.run_load(
+        settings,
+        trans_only,
+        key_prefix=key_prefix,
+        load_date=date(2022, 1, 3),
+        backfill=Window(start=LATE_DAY, end=LATE_DAY),
+    )
+    assert date_mismatches(loader_conn, loader_lake, source_copy, spec) == []
+    assert state(admin_conn, test_source) == {"trans": date(2022, 1, 1)}
+
+
+def test_reconcile_command_reports_dates_and_backfill_hint(
+    admin_conn: psycopg.Connection,
+    source_copy: str,
+    specs: list[TableSpec],
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # CLI смотрит в реестр; подменяем его тестовым источником, иначе команда
+    # сверяла бы копию с настоящим журналом berka.
+    monkeypatch.setattr("ingestion.cli.load_registry", lambda: tuple(specs))
+    settings = load_settings()
+    cli = CliRunner()
+
+    load_then_late_row_then_increment(settings, admin_conn, source_copy, trans_only, key_prefix)
+    result = cli.invoke(app, ["reconcile", "-t", "trans"])
+    assert result.exit_code == 1
+    assert "2021-12-24: источник 1, озеро 0" in result.stdout
+    assert (
+        "neobank-ingest load -t trans --backfill-from 2021-12-24 --backfill-to 2021-12-24"
+        in result.stdout
+    )
+
+    runner.run_load(
+        settings,
+        trans_only,
+        key_prefix=key_prefix,
+        load_date=date(2022, 1, 3),
+        backfill=Window(start=LATE_DAY, end=LATE_DAY),
+    )
+    result = cli.invoke(app, ["reconcile", "-t", "trans"])
+    assert result.exit_code == 0
+    assert result.stdout.startswith("✓ trans")
