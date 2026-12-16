@@ -65,8 +65,19 @@ def configure_logging(
     structlog.configure(
         processors=processors,
         wrapper_class=structlog.make_filtering_bound_logger(level),
-        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
+        logger_factory=_stderr_logger,
     )
+
+
+def _stderr_logger(*_args: object) -> structlog.PrintLogger:
+    """Поток берётся при создании логгера, а не при настройке.
+
+    PrintLoggerFactory(file=sys.stderr) запоминал объект sys.stderr на
+    момент configure_logging. Когда stderr подменён временно — так делает
+    CliRunner в тестах, — после возврата логи писались в закрытый буфер:
+    «I/O operation on closed file» в тестах, запущенных после CLI.
+    """
+    return structlog.PrintLogger(file=sys.stderr)
 
 
 def new_run_id() -> uuid.UUID:
