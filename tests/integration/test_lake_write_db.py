@@ -18,7 +18,7 @@ from psycopg import sql
 from pyarrow import fs
 
 from ingestion.checksum import lake_checksum, source_checksum
-from ingestion.errors import ConfigError
+from ingestion.errors import ConfigError, VerificationError
 from ingestion.extract import extract_batches, snapshot
 from ingestion.models import TableSpec
 from ingestion.registry import load_registry
@@ -116,7 +116,7 @@ def test_postgres_and_parquet_sums_match_to_the_cent(
         ]
 
     assert [w.row_count for w in written] == [2, 1]
-    back = pa.concat_tables([read_back(loader_lake, bucket, w) for w in written])
+    back = pa.concat_tables([read_back(loader_lake, bucket, w, "trans") for w in written])
     assert lake_checksum(back, trans) == expected
 
 
@@ -138,8 +138,8 @@ def test_tampered_object_is_detected(
     with admin_lake.open_output_stream(f"{bucket}/{key}") as out:
         out.write(to_parquet_bytes(forged))
 
-    with pytest.raises(ValueError, match="sha256"):
-        read_back(loader_lake, bucket, written)
+    with pytest.raises(VerificationError, match="sha256"):
+        read_back(loader_lake, bucket, written, "trans")
 
 
 def test_access_denied_is_config_error_not_retriable(

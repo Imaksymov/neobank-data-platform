@@ -23,7 +23,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from pyarrow import fs
 
-from ingestion.errors import ConfigError, IngestionError, StorageUnavailableError
+from ingestion.errors import (
+    ConfigError,
+    IngestionError,
+    StorageUnavailableError,
+    VerificationError,
+)
 
 
 def _storage_error(action: str, path: str, exc: OSError) -> IngestionError:
@@ -81,11 +86,11 @@ def write_part(lake: fs.S3FileSystem, bucket: str, key: str, batch: pa.RecordBat
     )
 
 
-def read_back(lake: fs.S3FileSystem, bucket: str, written: WrittenFile) -> pa.Table:
+def read_back(lake: fs.S3FileSystem, bucket: str, written: WrittenFile, table: str) -> pa.Table:
     """Читает объект из хранилища и сверяет байты с записанными.
 
-    Несовпадение sha256 или размера — не временный сбой, а порча данных:
-    ValueError, который вызывающий код превращает в VerificationError.
+    Несовпадение sha256 или размера — не временный сбой, а провал сверки:
+    VerificationError, фатальная, с обеими сторонами для разбора.
     """
     path = f"{bucket}/{written.object_key}"
     try:
@@ -95,9 +100,9 @@ def read_back(lake: fs.S3FileSystem, bucket: str, written: WrittenFile) -> pa.Ta
         raise _storage_error("чтение", path, exc) from exc
     digest = hashlib.sha256(data).hexdigest()
     if len(data) != written.bytes or digest != written.sha256:
-        message = (
-            f"{path}: в хранилище {len(data)} байт sha256={digest}, "
-            f"записано {written.bytes} байт sha256={written.sha256}"
+        raise VerificationError(
+            table,
+            source={"object": path, "bytes": written.bytes, "sha256": written.sha256},
+            lake={"object": path, "bytes": len(data), "sha256": digest},
         )
-        raise ValueError(message)
     return pq.read_table(pa.BufferReader(data))

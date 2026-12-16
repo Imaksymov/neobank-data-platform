@@ -13,6 +13,7 @@ ingestion_table_load_success_check сравнивает jsonb: для него "
 "0.00" — разные значения, хотя Decimal считает их равными.
 """
 
+from collections.abc import Iterable
 from datetime import date
 from decimal import Decimal
 
@@ -72,3 +73,29 @@ def lake_checksum(table: pa.Table, spec: TableSpec) -> Checksum:
         column = table.column(spec.watermark_column)
         min_date, max_date = pc.min(column).as_py(), pc.max(column).as_py()
     return Checksum(row_count=table.num_rows, sums=sums, min_date=min_date, max_date=max_date)
+
+
+def merge_checksums(spec: TableSpec, parts: Iterable[Checksum]) -> Checksum:
+    """Сумма по частям — та же, что по таблице целиком.
+
+    Позволяет сверять файлы по одному: склеить все части trans в одну
+    таблицу значило бы держать её в памяти целиком, ради чего и нужны
+    чанки. Пустой набор частей — контрольная сумма пустой таблицы.
+    """
+    total = lake_checksum(spec.arrow_schema().empty_table(), spec)
+    rows, sums = total.row_count, dict(total.sums)
+    min_dates: list[date] = []
+    max_dates: list[date] = []
+    for part in parts:
+        rows += part.row_count
+        for name, value in part.sums.items():
+            sums[name] += value
+        if part.min_date is not None and part.max_date is not None:
+            min_dates.append(part.min_date)
+            max_dates.append(part.max_date)
+    return Checksum(
+        row_count=rows,
+        sums=sums,
+        min_date=min(min_dates, default=None),
+        max_date=max(max_dates, default=None),
+    )
