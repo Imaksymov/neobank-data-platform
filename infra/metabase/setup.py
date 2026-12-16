@@ -1,4 +1,4 @@
-"""Провижининг Metabase: первичная настройка, подключение БД, дашборд.
+"""Провижининг Metabase: первичная настройка, подключение БД, дашборды.
 
 Зачем скриптом, а не кликами: H2-база Metabase живёт в томе, и после
 `docker compose down -v` настройка исчезает вместе с ней. Скрипт делает
@@ -21,11 +21,12 @@ import httpx
 
 CARDS_DIR: Final[Path] = Path(__file__).parent / "cards"
 DB_NAME: Final[str] = "NeoBank (berka)"
-DASHBOARD_NAME: Final[str] = "NeoBank — обзор портфеля"
 
 # Карточки: файл запроса, подпись, тип визуализации, место на сетке
 # (сетка Metabase — 24 колонки) и настройки осей для графиков.
-CARDS: Final[list[dict[str, Any]]] = [
+# Имена карточек уникальны на всех дашбордах: по ним скрипт находит
+# уже созданные.
+PORTFOLIO_CARDS: Final[list[dict[str, Any]]] = [
     {
         "file": "portfolio_summary.sql",
         "name": "Портфель в цифрах",
@@ -60,6 +61,77 @@ CARDS: Final[list[dict[str, Any]]] = [
         "layout": {"col": 0, "row": 10, "size_x": 24, "size_y": 7},
         "settings": {},
     },
+]
+
+# Операционный дашборд дата-инженера: жив ли конвейер, где водяные знаки,
+# что упало и почему. Источник — журнал meta.ingestion_* (спецификация
+# загрузчика, раздел 5), роль bi_readonly читает его.
+MONITORING_CARDS: Final[list[dict[str, Any]]] = [
+    {
+        "file": "ingestion_hours_since_commit.sql",
+        "name": "Часов с последней фиксации",
+        "display": "scalar",
+        "layout": {"col": 0, "row": 0, "size_x": 8, "size_y": 3},
+        "settings": {},
+    },
+    {
+        "file": "ingestion_failed_7d.sql",
+        "name": "Упавших запусков за 7 дней",
+        "display": "scalar",
+        "layout": {"col": 8, "row": 0, "size_x": 8, "size_y": 3},
+        "settings": {},
+    },
+    {
+        "file": "ingestion_running.sql",
+        "name": "Запусков в работе",
+        "display": "scalar",
+        "layout": {"col": 16, "row": 0, "size_x": 8, "size_y": 3},
+        "settings": {},
+    },
+    {
+        "file": "ingestion_state.sql",
+        "name": "Водяные знаки по таблицам",
+        "display": "table",
+        "layout": {"col": 0, "row": 3, "size_x": 24, "size_y": 5},
+        "settings": {},
+    },
+    {
+        "file": "ingestion_runs_daily.sql",
+        "name": "Запуски по дням",
+        "display": "bar",
+        "layout": {"col": 0, "row": 8, "size_x": 12, "size_y": 7},
+        "settings": {
+            "graph.dimensions": ["День", "Статус"],
+            "graph.metrics": ["Запусков"],
+            "stackable.stack_type": "stacked",
+        },
+    },
+    {
+        "file": "ingestion_lake_by_table.sql",
+        "name": "Озеро по манифесту: зафиксировано и сироты",
+        "display": "table",
+        "layout": {"col": 12, "row": 8, "size_x": 12, "size_y": 7},
+        "settings": {},
+    },
+    {
+        "file": "ingestion_runs_recent.sql",
+        "name": "Последние запуски",
+        "display": "table",
+        "layout": {"col": 0, "row": 15, "size_x": 24, "size_y": 8},
+        "settings": {},
+    },
+    {
+        "file": "ingestion_failures.sql",
+        "name": "Упавшие запуски и причины",
+        "display": "table",
+        "layout": {"col": 0, "row": 23, "size_x": 24, "size_y": 6},
+        "settings": {},
+    },
+]
+
+DASHBOARDS: Final[list[dict[str, Any]]] = [
+    {"name": "NeoBank — обзор портфеля", "cards": PORTFOLIO_CARDS},
+    {"name": "Загрузчик — мониторинг", "cards": MONITORING_CARDS},
 ]
 
 
@@ -128,6 +200,23 @@ def find_by_name(items: list[dict[str, Any]], name: str) -> dict[str, Any] | Non
     return next((item for item in items if item.get("name") == name), None)
 
 
+def native_query(card: dict[str, Any]) -> str | None:
+    """Текст SQL карточки в любом из форматов API.
+
+    Metabase принимает старый формат (dataset_query.native.query), а с
+    версии 0.57 отдаёт новый, MBQL 5 (dataset_query.stages[0].native).
+    Сравнение по одному пути видело бы разницу всегда и обновляло бы все
+    карточки на каждом запуске — проверено.
+    """
+    query = card.get("dataset_query") or {}
+    legacy = (query.get("native") or {}).get("query")
+    if isinstance(legacy, str):
+        return legacy
+    stages = query.get("stages") or [{}]
+    native = stages[0].get("native")
+    return native if isinstance(native, str) else None
+
+
 def ensure_database(mb: Metabase) -> int:
     """Подключение к Postgres ролью bi_readonly."""
     existing = find_by_name(mb.get_list("/api/database"), DB_NAME)
@@ -155,45 +244,55 @@ def ensure_database(mb: Metabase) -> int:
     return int(created["id"])
 
 
-def ensure_cards(mb: Metabase, database_id: int) -> list[tuple[int, dict[str, Any]]]:
+def ensure_cards(
+    mb: Metabase, database_id: int, cards: list[dict[str, Any]]
+) -> list[tuple[int, dict[str, Any]]]:
     existing = mb.get_list("/api/card")
     result: list[tuple[int, dict[str, Any]]] = []
 
-    for spec in CARDS:
+    for spec in cards:
         name = str(spec["name"])
+        body = {
+            "name": name,
+            "display": spec["display"],
+            "visualization_settings": spec["settings"],
+            "dataset_query": {
+                "database": database_id,
+                "type": "native",
+                "native": {"query": (CARDS_DIR / str(spec["file"])).read_text(encoding="utf-8")},
+            },
+        }
         found = find_by_name(existing, name)
-        if found is not None:
-            print(f"  карточка уже есть: {name}")
-            result.append((int(found["id"]), spec))
+        if found is None:
+            created = mb.post("/api/card", body)
+            print(f"  карточка создана: {name}")
+            result.append((int(created["id"]), spec))
             continue
 
-        query = (CARDS_DIR / str(spec["file"])).read_text(encoding="utf-8")
-        created = mb.post(
-            "/api/card",
-            {
-                "name": name,
-                "display": spec["display"],
-                "visualization_settings": spec["settings"],
-                "dataset_query": {
-                    "database": database_id,
-                    "type": "native",
-                    "native": {"query": query},
-                },
-            },
-        )
-        print(f"  карточка создана: {name}")
-        result.append((int(created["id"]), spec))
+        # Источник правды — файл в репозитории. Без обновления правка SQL
+        # не доходила бы до Metabase, и дашборд молча расходился бы с кодом.
+        current = native_query(found)
+        if (current, found.get("display"), found.get("visualization_settings")) != (
+            body["dataset_query"]["native"]["query"],
+            body["display"],
+            body["visualization_settings"],
+        ):
+            mb.put(f"/api/card/{found['id']}", body)
+            print(f"  карточка обновлена из файла: {name}")
+        else:
+            print(f"  карточка актуальна: {name}")
+        result.append((int(found["id"]), spec))
 
     return result
 
 
-def ensure_dashboard(mb: Metabase, cards: list[tuple[int, dict[str, Any]]]) -> int:
-    existing = find_by_name(mb.get_list("/api/dashboard"), DASHBOARD_NAME)
+def ensure_dashboard(mb: Metabase, name: str, cards: list[tuple[int, dict[str, Any]]]) -> int:
+    existing = find_by_name(mb.get_list("/api/dashboard"), name)
     if existing is not None:
         print(f"  дашборд уже есть, id={existing['id']}")
         return int(existing["id"])
 
-    dashboard = mb.post("/api/dashboard", {"name": DASHBOARD_NAME})
+    dashboard = mb.post("/api/dashboard", {"name": name})
     dashboard_id = int(dashboard["id"])
 
     # Отрицательные id — соглашение Metabase для ещё не созданных
@@ -227,12 +326,16 @@ def main() -> int:
             mb.setup(email, password, str(token))
 
         database_id = ensure_database(mb)
-        cards = ensure_cards(mb, database_id)
-        dashboard_id = ensure_dashboard(mb, cards)
+        urls = []
+        for dashboard in DASHBOARDS:
+            print(f"Дашборд «{dashboard['name']}»")
+            cards = ensure_cards(mb, database_id, dashboard["cards"])
+            dashboard_id = ensure_dashboard(mb, dashboard["name"], cards)
+            urls.append(f"{dashboard['name']}: {base_url}/dashboard/{dashboard_id}")
     finally:
         mb.close()
 
-    print(f"\nГотово: {base_url}/dashboard/{dashboard_id}")
+    print("\nГотово:\n  " + "\n  ".join(urls))
     return 0
 
 
