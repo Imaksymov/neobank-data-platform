@@ -50,6 +50,7 @@ from ingestion.journal import (
     register_run,
     start_table,
 )
+from ingestion.lake import open_lake
 from ingestion.log import configure_logging
 from ingestion.models import (
     Checksum,
@@ -912,3 +913,74 @@ def test_reconcile_command_reports_dates_and_backfill_hint(
     result = cli.invoke(app, ["reconcile", "-t", "trans"])
     assert result.exit_code == 0
     assert result.stdout.startswith("✓ trans")
+
+
+# --- повторы и обрыв источника (неделя 5) -----------------------------------
+
+
+def test_source_connection_lost_is_recorded_as_retriable(
+    admin_conn: psycopg.Connection,
+    source_copy: str,
+    trans_only: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Обрыв убивает курсор вместе со снимком — повторять выборку не на чем:
+    # запуск падает целиком, класс ошибки — из нашей иерархии, а не драйвера.
+    real = writer.write_part
+
+    def kill_source_session(lake: Any, bucket: str, key: str, batch: Any) -> WrittenFile:
+        admin_conn.execute(
+            "select pg_terminate_backend(pid) from pg_stat_activity "
+            "where application_name = 'neobank-ingest:source'"
+        )
+        return real(lake, bucket, key, batch)
+
+    monkeypatch.setattr("ingestion.runner.write_part", kill_source_session)
+    with pytest.raises(SourceUnavailableError, match="Postgres"):
+        runner.run_load(load_settings(), trans_only, key_prefix=key_prefix, load_date=LOAD_DATE)
+
+    [(_, status, error_class)] = runs(admin_conn, test_source)
+    assert (status, error_class) == ("failed", "SourceUnavailableError")
+
+
+class _FlakyFirstPut:
+    """Настоящее хранилище, у которого первый PUT падает временной ошибкой."""
+
+    def __init__(self, real: fs.S3FileSystem) -> None:
+        self.real, self.puts = real, 0
+
+    def open_output_stream(self, path: str) -> Any:
+        self.puts += 1
+        if self.puts == 1:
+            raise OSError("AWS Error SLOW_DOWN during CreateMultipartUpload: 503 Slow Down")
+        return self.real.open_output_stream(path)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.real, name)
+
+
+def test_storage_retries_are_transparent_to_the_protocol(
+    admin_conn: psycopg.Connection,
+    source_copy: str,
+    specs: list[TableSpec],
+    key_prefix: str,
+    test_source: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flaky: list[_FlakyFirstPut] = []
+
+    def open_flaky_lake(settings: Any) -> Any:
+        flaky.append(_FlakyFirstPut(open_lake(settings)))
+        return flaky[-1]
+
+    monkeypatch.setattr("ingestion.runner.open_lake", open_flaky_lake)
+    monkeypatch.setattr("ingestion.writer._sleep", lambda _s: None)
+    run_id = runner.run_load(load_settings(), specs, key_prefix=key_prefix, load_date=LOAD_DATE)
+
+    assert runs(admin_conn, test_source) == [(run_id, "succeeded", None)]
+    assert len(manifest(admin_conn, run_id)) == 3  # district + две части trans
+    assert flaky[0].puts == 4  # три файла и одна неудачная попытка
+    for _status, src, lake in table_loads(admin_conn, run_id).values():
+        assert src == lake

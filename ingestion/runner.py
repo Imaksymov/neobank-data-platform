@@ -222,15 +222,22 @@ def run_load(
             commit_run(meta, run_id, [s.table for s in specs])
         except BaseException as exc:
             # BaseException: и Ctrl+C должен оставить failed, а не running.
-            log.error("run_failed", error_class=type(exc).__name__, error=str(exc))
+            # Обрыв источника — в классе нашей иерархии и в журнале, и наружу:
+            # класс ошибки на дашборде отвечает «можно ли повторить», а
+            # OperationalError из psycopg на этот вопрос не отвечает.
+            recorded: BaseException = (
+                SourceUnavailableError(f"Postgres: {exc}")
+                if isinstance(exc, psycopg.OperationalError)
+                else exc
+            )
+            log.error("run_failed", error_class=type(recorded).__name__, error=str(recorded))
             try:
-                fail_run(meta, run_id, exc)
+                fail_run(meta, run_id, recorded)
             except Exception:  # исходная ошибка важнее ошибки записи в журнал
-                # Запуск останется running; его зачистит следующий (неделя 5).
+                # Запуск останется running; его зачистит следующий под блокировкой.
                 log.exception("fail_run_failed")
-            if isinstance(exc, psycopg.OperationalError):
-                message = f"Postgres: {exc}"
-                raise SourceUnavailableError(message) from exc
+            if recorded is not exc:
+                raise recorded from exc
             raise
 
         log.info("run_committed")

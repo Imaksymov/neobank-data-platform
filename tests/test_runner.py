@@ -5,10 +5,11 @@ from datetime import date
 import pytest
 from pydantic import ValidationError
 
-from ingestion.errors import ConfigError
+from ingestion.config import load_settings
+from ingestion.errors import ConfigError, SourceUnavailableError
 from ingestion.models import LoadMode, Window
 from ingestion.registry import load_registry
-from ingestion.runner import plan_window
+from ingestion.runner import code_version, plan_window, run_load
 
 SPECS = {s.table: s for s in load_registry()}
 
@@ -99,3 +100,18 @@ def test_bad_plans_are_config_errors(
 def test_window_start_after_end_is_impossible() -> None:
     with pytest.raises(ValidationError, match="позже"):
         Window(start=date(2021, 1, 2), end=date(2021, 1, 1))
+
+
+def test_unreachable_postgres_is_retriable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POSTGRES_PORT", "5999")
+    with pytest.raises(SourceUnavailableError, match="Postgres недоступен"):
+        run_load(load_settings(), [SPECS["trans"]])
+
+
+def test_code_version_without_git_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Загрузчик в контейнере без git не должен падать из-за подписи версии.
+    def no_git(*_args: object, **_kwargs: object) -> None:
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr("ingestion.runner.subprocess.run", no_git)
+    assert code_version() == "unknown"
