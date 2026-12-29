@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
@@ -63,55 +63,11 @@ from ingestion.models import (
     Window,
 )
 from ingestion.reconcile import DateMismatch, compare_counts, lake_counts, source_counts
-from ingestion.registry import load_registry
 from ingestion.writer import WrittenFile
 
 pytestmark = pytest.mark.integration
 
 LOAD_DATE = date(2022, 1, 1)  # окно trans: date <= 2021-12-31
-TRANS_ROWS = [
-    (1, date(2020, 1, 5), Decimal("0.01"), Decimal("-0.01")),
-    (2, date(2021, 6, 30), Decimal("9999999999.99"), Decimal("12.60")),
-    (3, date(2021, 12, 31), Decimal("-0.01"), Decimal("0.00")),
-    (4, date(2022, 1, 1), Decimal("500.00"), Decimal("1.00")),  # сегодня: за окном
-]
-
-
-@pytest.fixture
-def source_copy(
-    admin_conn: psycopg.Connection,
-    disposable_schema: str,
-    copy_table: Callable[[str], None],
-    monkeypatch: pytest.MonkeyPatch,
-) -> str:
-    """Копии district и trans с известными строками; загрузчик читает их."""
-    copy_table("district")
-    copy_table("trans")
-    admin_conn.execute(
-        sql.SQL(
-            "insert into {} (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, "
-            "a11, a12, a13, a14, a15, a16) "
-            "values (1, 'Hl.m. Praha', 'Prague', 1204953, 0, 0, 0, 1, 1, 100.0, "
-            "12541, 0.29, 0.43, 167, 85677, 99107)"
-        ).format(sql.Identifier(disposable_schema, "district"))
-    )
-    with admin_conn.cursor() as cur:
-        cur.executemany(
-            sql.SQL(
-                "insert into {} (trans_id, account_id, date, type, amount, balance) "
-                "values (%s, 1, %s, 'PRIJEM', %s, %s)"
-            ).format(sql.Identifier(disposable_schema, "trans")),
-            TRANS_ROWS,
-        )
-    monkeypatch.setenv("INGESTION_SOURCE_SCHEMA", disposable_schema)
-    monkeypatch.setenv("INGESTION_CHUNK_SIZE", "2")  # trans — две части
-    return disposable_schema
-
-
-@pytest.fixture
-def specs(test_source: str) -> list[TableSpec]:
-    by_table = {s.table: s for s in load_registry()}
-    return [by_table[t].model_copy(update={"source": test_source}) for t in ("district", "trans")]
 
 
 def run(settings: Settings, specs: list[TableSpec], key_prefix: str) -> uuid.UUID:
@@ -353,11 +309,6 @@ def test_database_refuses_success_without_matching_checksums(
 
 
 # --- окна и водяной знак (неделя 5) -----------------------------------------
-
-
-@pytest.fixture
-def trans_only(specs: list[TableSpec]) -> list[TableSpec]:
-    return [s for s in specs if s.table == "trans"]
 
 
 def window_of(conn: psycopg.Connection, run_id: uuid.UUID, table: str) -> tuple[Any, ...]:
