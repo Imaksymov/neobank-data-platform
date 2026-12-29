@@ -15,6 +15,7 @@
 from datetime import datetime
 from typing import Annotated, Final, NoReturn
 
+import duckdb
 import psycopg
 import typer
 from pydantic import ValidationError
@@ -30,6 +31,7 @@ from ingestion.reconcile import compare_counts, lake_counts, source_counts
 from ingestion.registry import load_registry
 from ingestion.runner import run_load
 from ingestion.schema_check import check_source_schema
+from ingestion.warehouse import load_raw, raw_table
 
 EXIT_FATAL: Final = 1
 EXIT_USAGE: Final = 2
@@ -220,3 +222,41 @@ def reconcile(table: TablesOption = None, since: DateOption = None) -> None:
         _fail(f"MinIO недоступен: {exc}", EXIT_RETRIABLE)
     if mismatched:
         _fail(f"таблиц с расхождениями: {mismatched}", EXIT_FATAL)
+
+
+@app.command()
+def warehouse(table: TablesOption = None) -> None:
+    """Догрузить зафиксированные файлы озера в DuckDB (слой raw).
+
+    Только файлы успешных запусков, по манифесту. Повторный запуск
+    догружает новые; уже загруженные пропускает.
+    """
+    settings = _settings()
+    specs = _select(table)
+    path = settings.warehouse.path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with (
+            psycopg.connect(settings.source.conninfo(), autocommit=True) as meta,
+            duckdb.connect(str(path)) as con,
+        ):
+            result = load_raw(con, meta, open_lake(settings.lake), settings.lake.bucket, specs)
+            totals = {
+                name: con.execute(f"select count(*) from {raw_table(spec)}").fetchone()
+                for spec in specs
+                if (name := f"{spec.source}__{spec.table}")
+            }
+    except psycopg.OperationalError as exc:
+        _fail(f"Postgres недоступен: {exc}", EXIT_RETRIABLE)
+    except duckdb.IOException as exc:
+        # Файл DuckDB занят другим процессом: у DuckDB один писатель.
+        _fail(f"хранилище {path} занято: {exc}", EXIT_RETRIABLE)
+    except RetriableError as exc:
+        _fail(f"{type(exc).__name__}: {exc} — можно повторить", EXIT_RETRIABLE)
+    except FatalError as exc:
+        _fail(f"{type(exc).__name__}: {exc} — нужен разбор, не повторять", EXIT_FATAL)
+    for name, total in totals.items():
+        added = result.tables.get(name)
+        change = f"+{added.files} файлов, +{added.rows} строк" if added else "без изменений"
+        typer.echo(f"raw.{name:<22} {change:<32} всего {total[0] if total else 0}")
+    typer.echo(f"{path}  (уже загруженных файлов пропущено: {result.skipped_files})")

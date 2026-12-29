@@ -11,6 +11,9 @@
 """
 
 from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from uuid import UUID
 
 import psycopg
 import pyarrow as pa
@@ -53,3 +56,34 @@ def read_committed(
         pq.read_table(f"{bucket}/{key}", filesystem=lake, columns=names, schema=schema)
         for key in keys
     )
+
+
+@dataclass(frozen=True)
+class ManifestEntry:
+    """Файл зафиксированного набора со всем, что нужно его потребителю."""
+
+    object_key: str
+    run_id: UUID
+    source: str
+    table: str
+    committed_at: datetime  # момент фиксации запуска — _loaded_at в хранилище
+    row_count: int
+    bytes: int
+    sha256: str
+
+
+def committed_manifest(conn: psycopg.Connection, sources: Sequence[str]) -> list[ManifestEntry]:
+    """Манифест успешных запусков источников, в порядке фиксации."""
+    rows = conn.execute(
+        "select f.object_key, f.run_id, r.source_name, f.table_name, r.finished_at, "
+        "f.row_count, f.bytes, f.sha256 "
+        "from meta.ingestion_file as f "
+        "inner join meta.ingestion_run as r on f.run_id = r.run_id "
+        "inner join meta.ingestion_table_load as tl "
+        "on f.run_id = tl.run_id and f.table_name = tl.table_name "
+        "where r.source_name = any(%s) "
+        "and r.status = 'succeeded' and tl.status = 'succeeded' "
+        "order by r.finished_at, f.object_key",
+        (list(sources),),
+    ).fetchall()
+    return [ManifestEntry(*row) for row in rows]

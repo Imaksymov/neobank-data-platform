@@ -117,6 +117,17 @@ class NbuSettings(BaseSettings):
     history_years: int = Field(default=5, gt=0, validation_alias="NBU_HISTORY_YEARS")
 
 
+class WarehouseSettings(BaseSettings):
+    """Хранилище DuckDB (неделя 8): один файл, без сервера."""
+
+    model_config = _SETTINGS_CONFIG
+
+    path: Path = Field(
+        default=Path(__file__).resolve().parents[1] / "warehouse" / "neobank.duckdb",
+        validation_alias="WAREHOUSE_PATH",
+    )
+
+
 class Settings(BaseModel):
     """Вся конфигурация, неизменяемая после загрузки."""
 
@@ -126,6 +137,7 @@ class Settings(BaseModel):
     lake: LakeSettings
     loader: LoaderSettings
     nbu: NbuSettings
+    warehouse: WarehouseSettings
 
 
 def load_settings() -> Settings:
@@ -135,4 +147,5 @@ def load_settings() -> Settings:
         lake=LakeSettings(),
         loader=LoaderSettings(),
         nbu=NbuSettings(),
+        warehouse=WarehouseSettings(),
     )

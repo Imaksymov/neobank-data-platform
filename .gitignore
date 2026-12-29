@@ -9,3 +9,6 @@ __pycache__/
 .coverage
 .ruff_cache/
 .mypy_cache/
+
+# Хранилище DuckDB — производное от озера, пересобирается командой warehouse
+warehouse/
