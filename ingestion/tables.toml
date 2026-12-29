@@ -150,9 +150,11 @@ columns = [
 # Источник nbu — API НБУ (неделя 6). Имена колонок — поля ответа API:
 # raw зеркалит источник, переименование — работа staging.
 #
-# Типы — по фактическим данным (2026-12-29): курс до 7 знаков после
-# запятой (0.0000898) и до 109 260.37 (золото) -> decimal(18, 7); ставка
-# до 2 знаков -> decimal(9, 4). JSON разбирается с parse_float=Decimal:
+# Типы — по фактическим данным за всю загружаемую историю, а не по
+# выборке: курс до 8 знаков после запятой (IRR, 0.00064796 — 1 099 строк
+# за 5 лет) и до 6 целых цифр (золото, 109 260.37) -> decimal(18, 8);
+# ставка до 2 знаков -> decimal(9, 4). Первая версия, decimal(18, 7) по
+# данным одного дня, упала на настоящем бэкфилле — см. AF-007. JSON разбирается с parse_float=Decimal:
 # через float курс 0.0000898 уже не был бы точным. Больше знаков в
 # ответе — явная ошибка, а не округление.
 #
@@ -174,7 +176,7 @@ columns = [
   { name = "r030", type = "int32", nullable = false },
   { name = "cc", type = "string", nullable = false },
   { name = "txt", type = "string", nullable = false },
-  { name = "rate", type = "decimal", precision = 18, scale = 7, nullable = false },
+  { name = "rate", type = "decimal", precision = 18, scale = 8, nullable = false },
   { name = "special", type = "string", nullable = true },
 ]
 

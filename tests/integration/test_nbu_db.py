@@ -111,8 +111,8 @@ def test_backfill_then_incremental_through_the_same_protocol(
     ).fetchone()
     assert key is not None
     table = pq.read_table(f"raw/{key[0]}", filesystem=admin_lake)
-    assert str(table.schema.field("rate").type) == "decimal128(18, 7)"
-    assert table.column("rate").to_pylist()[0] == Decimal("41.9292000")
+    assert str(table.schema.field("rate").type) == "decimal128(18, 8)"
+    assert table.column("rate").to_pylist()[0] == Decimal("41.92920000")
 
 
 def test_empty_state_backfills_configured_history(
