@@ -24,7 +24,11 @@ def trans() -> TableSpec:
     return next(s for s in load_registry() if s.table == "trans")
 
 
-@pytest.mark.parametrize("spec", load_registry(), ids=lambda s: s.table)
+# Сверка схемы Postgres — только для таблиц Postgres-источника; API НБУ
+# проверяется валидацией ответа (ingestion/nbu.py).
+@pytest.mark.parametrize(
+    "spec", [s for s in load_registry() if s.source == "berka"], ids=lambda s: s.table
+)
 def test_registry_matches_berka(loader_conn: psycopg.Connection, spec: TableSpec) -> None:
     # Только чтение каталога: в berka ничего не меняется.
     check_source_schema(loader_conn, "berka", spec)

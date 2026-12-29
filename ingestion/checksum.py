@@ -13,9 +13,10 @@ ingestion_table_load_success_check сравнивает jsonb: для него "
 "0.00" — разные значения, хотя Decimal считает их равными.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import date
 from decimal import Decimal
+from typing import Any
 
 import psycopg
 import pyarrow as pa
@@ -98,4 +99,28 @@ def merge_checksums(spec: TableSpec, parts: Iterable[Checksum]) -> Checksum:
         sums=sums,
         min_date=min(min_dates, default=None),
         max_date=max(max_dates, default=None),
+    )
+
+
+def records_checksum(spec: TableSpec, records: Iterable[Mapping[str, Any]]) -> Checksum:
+    """Сторона источника для API: по провалидированным записям ответа.
+
+    Считается обычной арифметикой Decimal, независимо от Arrow: сверка с
+    файлами ловит и ошибку преобразования в Arrow, и ошибку записи.
+    """
+    scales = _scales(spec)
+    rows = 0
+    sums = dict.fromkeys(scales, Decimal(0))
+    days: list[date] = []
+    for record in records:
+        rows += 1
+        for name in scales:
+            sums[name] += record[name]
+        if spec.watermark_column is not None:
+            days.append(record[spec.watermark_column])
+    return Checksum(
+        row_count=rows,
+        sums={name: _quantize(value, scales[name]) for name, value in sums.items()},
+        min_date=min(days, default=None),
+        max_date=max(days, default=None),
     )

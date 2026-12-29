@@ -26,12 +26,15 @@ lookback по вчерашний день, при пустом состояни�
 """
 
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import Protocol
 from uuid import UUID
 
 import psycopg
+import pyarrow as pa
 import structlog
 from pyarrow import fs
 
@@ -55,10 +58,11 @@ from ingestion.journal import (
     register_run,
     start_table,
     try_lock_source,
+    unlock_source,
 )
 from ingestion.lake import open_lake
 from ingestion.log import bind_run, get_logger, new_run_id
-from ingestion.models import LoadMode, LoadResult, Status, TableSpec, Window
+from ingestion.models import Checksum, LoadMode, LoadResult, Status, TableSpec, Window
 from ingestion.schema_check import check_source_schema
 from ingestion.writer import WrittenFile, object_key, read_back, write_part
 
@@ -130,6 +134,54 @@ def plan_window(
     return LoadMode.INCREMENTAL, Window(start=start, end=yesterday)
 
 
+class Extractor(Protocol):
+    """Сторона источника в протоколе — всё, что зависит от источника.
+
+    Ядро протокола (блокировка, зачистка, план, журнал, запись, сверка,
+    фиксация) одно для всех источников (спецификация, раздел 16: API НБУ —
+    «по тому же контракту»). Экстрактор отвечает на два вопроса: какие
+    контрольные суммы у окна в источнике и какие в нём строки.
+    """
+
+    def checksum(self, spec: TableSpec, window: Window) -> Checksum: ...
+
+    def batches(self, spec: TableSpec, window: Window) -> Iterator[pa.RecordBatch]: ...
+
+
+OpenExtractor = Callable[[Sequence[TableSpec]], AbstractContextManager[Extractor]]
+
+
+class PostgresExtractor:
+    """Источник-таблица Postgres: суммы и строки — в одном снимке."""
+
+    def __init__(self, conn: psycopg.Connection, db_schema: str, chunk_size: int) -> None:
+        self.conn, self.db_schema, self.chunk_size = conn, db_schema, chunk_size
+
+    def checksum(self, spec: TableSpec, window: Window) -> Checksum:
+        return source_checksum(self.conn, self.db_schema, spec, window)
+
+    def batches(self, spec: TableSpec, window: Window) -> Iterator[pa.RecordBatch]:
+        return extract_batches(self.conn, self.db_schema, spec, self.chunk_size, window)
+
+
+@contextmanager
+def open_postgres(settings: Settings, specs: Sequence[TableSpec]) -> Iterator[Extractor]:
+    """Подключение, сверка схемы всех таблиц (до регистрации запуска), снимок."""
+    try:
+        # application_name — подпись в pg_stat_activity и pg_locks.
+        src = psycopg.connect(
+            settings.source.conninfo(), autocommit=True, application_name="neobank-ingest:source"
+        )
+    except psycopg.OperationalError as exc:
+        message = f"Postgres недоступен: {exc}"
+        raise SourceUnavailableError(message) from exc
+    with src:
+        for spec in specs:
+            check_source_schema(src, settings.source.db_schema, spec)
+        with snapshot(src):
+            yield PostgresExtractor(src, settings.source.db_schema, settings.loader.chunk_size)
+
+
 def run_load(
     settings: Settings,
     specs: Sequence[TableSpec],
@@ -139,7 +191,7 @@ def run_load(
     load_date: date | None = None,
     backfill: Window | None = None,
 ) -> UUID:
-    """Загружает таблицы одного источника одним запуском. Возвращает run_id.
+    """Загрузка таблиц Postgres-источника одним запуском. Возвращает run_id.
 
     backfill — явное окно для incremental-таблиц: досыпка пропущенного или
     повторная загрузка периода (раздел 9). Водяной знак он не откатит:
@@ -148,13 +200,39 @@ def run_load(
     key_prefix — только для тестов: объекты под raw/_test_*/, а не рядом
     с настоящими данными.
     """
+    return execute_run(
+        settings,
+        specs,
+        lambda selected: open_postgres(settings, selected),
+        triggered_by=triggered_by,
+        key_prefix=key_prefix,
+        load_date=load_date,
+        backfill=backfill,
+    )
+
+
+def execute_run(
+    settings: Settings,
+    specs: Sequence[TableSpec],
+    open_extractor: OpenExtractor,
+    *,
+    triggered_by: Trigger = "manual",
+    key_prefix: str = "",
+    load_date: date | None = None,
+    backfill: Window | None = None,
+    earliest: date | None = None,
+) -> UUID:
+    """Протокол фиксации для любого источника (спецификация, раздел 3).
+
+    earliest — начало доступной истории для источников без «начала
+    таблицы» (API): окно без левой границы начинается с него.
+    """
     sources = {s.source for s in specs}
     if len(sources) != 1:
         message = f"один запуск — один источник, получено: {sorted(sources)}"
         raise ConfigError(message)
     source = sources.pop()
     load_date = load_date or datetime.now(UTC).date()
-    log = get_logger()
     # Контекст лога — с чистого листа: до регистрации run_id ещё нет, и без
     # очистки строки о блокировке и зачистке несли бы run_id прошлого запуска
     # в этом процессе (оркестраторы переиспользуют рабочие процессы).
@@ -162,11 +240,6 @@ def run_load(
     structlog.contextvars.bind_contextvars(source=source)
 
     try:
-        # application_name — подпись в pg_stat_activity и pg_locks: кто держит
-        # блокировку и что делает, видно без расспросов.
-        src = psycopg.connect(
-            settings.source.conninfo(), autocommit=True, application_name="neobank-ingest:source"
-        )
         meta = psycopg.connect(
             settings.source.conninfo(), autocommit=True, application_name="neobank-ingest:meta"
         )
@@ -174,23 +247,58 @@ def run_load(
         message = f"Postgres недоступен: {exc}"
         raise SourceUnavailableError(message) from exc
 
-    with src, meta:
+    with meta:
         if not try_lock_source(meta, source):
             message = f"источник {source} уже грузит другой запуск"
             raise LockNotAcquiredError(message)
-        stale = abandon_stale_runs(meta, source)
-        if stale:
-            log.warning("stale_runs_abandoned", runs=[str(r) for r in stale])
-
-        for spec in specs:
-            check_source_schema(src, settings.source.db_schema, spec)
-        plans = {
-            spec.table: plan_window(
-                spec,
+        try:
+            return _locked_run(
+                settings,
+                specs,
+                open_extractor,
+                meta,
+                source,
+                triggered_by=triggered_by,
+                key_prefix=key_prefix,
                 load_date=load_date,
-                watermark=read_watermark(meta, source, spec.table),
-                lookback_days=settings.loader.lookback_days,
                 backfill=backfill,
+                earliest=earliest,
+            )
+        finally:
+            if not meta.broken:
+                unlock_source(meta, source)
+
+
+def _locked_run(
+    settings: Settings,
+    specs: Sequence[TableSpec],
+    open_extractor: OpenExtractor,
+    meta: psycopg.Connection,
+    source: str,
+    *,
+    triggered_by: Trigger,
+    key_prefix: str,
+    load_date: date,
+    backfill: Window | None,
+    earliest: date | None,
+) -> UUID:
+    """Тело запуска под блокировкой источника."""
+    log = get_logger()
+    stale = abandon_stale_runs(meta, source)
+    if stale:
+        log.warning("stale_runs_abandoned", runs=[str(r) for r in stale])
+
+    with open_extractor(specs) as extractor:
+        plans = {
+            spec.table: _with_earliest(
+                plan_window(
+                    spec,
+                    load_date=load_date,
+                    watermark=read_watermark(meta, source, spec.table),
+                    lookback_days=settings.loader.lookback_days,
+                    backfill=backfill,
+                ),
+                earliest,
             )
             for spec in specs
         }
@@ -206,25 +314,24 @@ def run_load(
 
         try:
             lake = open_lake(settings.lake)
-            with snapshot(src):
-                for spec in specs:
-                    _load_table(
-                        src,
-                        meta,
-                        lake,
-                        settings,
-                        spec,
-                        plans[spec.table],
-                        run_id,
-                        load_date,
-                        key_prefix,
-                    )
+            for spec in specs:
+                _load_table(
+                    extractor,
+                    meta,
+                    lake,
+                    settings,
+                    spec,
+                    plans[spec.table],
+                    run_id,
+                    load_date,
+                    key_prefix,
+                )
             commit_run(meta, run_id, [s.table for s in specs])
         except BaseException as exc:
             # BaseException: и Ctrl+C должен оставить failed, а не running.
-            # Обрыв источника — в классе нашей иерархии и в журнале, и наружу:
-            # класс ошибки на дашборде отвечает «можно ли повторить», а
-            # OperationalError из psycopg на этот вопрос не отвечает.
+            # Обрыв источника — в классе нашей иерархии и в журнале, и
+            # наружу: класс ошибки на дашборде отвечает «можно ли
+            # повторить», а OperationalError из psycopg на это не отвечает.
             recorded: BaseException = (
                 SourceUnavailableError(f"Postgres: {exc}")
                 if isinstance(exc, psycopg.OperationalError)
@@ -240,12 +347,23 @@ def run_load(
                 raise recorded from exc
             raise
 
-        log.info("run_committed")
-        return run_id
+    log.info("run_committed")
+    return run_id
+
+
+def _with_earliest(plan: Plan, earliest: date | None) -> Plan:
+    mode, window = plan
+    if earliest is None or mode is LoadMode.FULL or window.start is not None:
+        return plan
+    assert window.end is not None  # incremental и backfill всегда с правой границей
+    if earliest > window.end:
+        message = f"окно до {window.end} раньше начала доступной истории {earliest}"
+        raise ConfigError(message)
+    return mode, Window(start=earliest, end=window.end)
 
 
 def _load_table(
-    src: psycopg.Connection,
+    extractor: Extractor,
     meta: psycopg.Connection,
     lake: fs.S3FileSystem,
     settings: Settings,
@@ -256,23 +374,21 @@ def _load_table(
     key_prefix: str,
 ) -> None:
     log = get_logger()
-    db_schema, bucket = settings.source.db_schema, settings.lake.bucket
+    bucket = settings.lake.bucket
     mode, window = plan
 
     with structlog.contextvars.bound_contextvars(table=spec.table):
         start_table(meta, run_id, spec.table, mode, window)
-        expected = source_checksum(src, db_schema, spec, window)
+        expected = extractor.checksum(spec, window)
 
         written: list[WrittenFile] = []
         rows_extracted = 0
-        batches = extract_batches(src, db_schema, spec, settings.loader.chunk_size, window)
-        for part, batch in enumerate(batches):
+        for part, batch in enumerate(extractor.batches(spec, window)):
             rows_extracted += batch.num_rows
             key = key_prefix + object_key(spec.source, spec.table, load_date, run_id, part)
             file = write_part(lake, bucket, key, batch)
             add_file(meta, run_id, spec.table, load_date, file)
             written.append(file)
-
         # По одному файлу: в памяти никогда не больше одной части.
         actual = merge_checksums(
             spec, (lake_checksum(read_back(lake, bucket, w, spec.table), spec) for w in written)

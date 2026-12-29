@@ -54,6 +54,18 @@ def try_lock_source(conn: psycopg.Connection, source: str) -> bool:
     return bool(row and row[0])
 
 
+def unlock_source(conn: psycopg.Connection, source: str) -> None:
+    """Явное снятие блокировки в конце запуска.
+
+    Закрытие соединения тоже снимает её, но асинхронно: клиент уходит
+    сразу, а серверный процесс отпускает блокировку чуть позже. Следующий
+    запуск, начатый сразу после этого, мог получить ложный «источник
+    занят» — поймано CI, где этот зазор заметен. Закрытие соединения
+    остаётся страховкой на случай смерти процесса.
+    """
+    conn.execute("select pg_advisory_unlock(hashtextextended(%s, 0))", (_lock_key(source),))
+
+
 def _lock_key(source: str) -> str:
     return f"neobank.ingestion:{source}"
 

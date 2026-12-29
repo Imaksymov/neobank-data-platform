@@ -34,18 +34,21 @@ def test_tables_lists_registry_in_order() -> None:
     result = runner.invoke(app, ["tables"])
     assert result.exit_code == 0
     lines = result.stdout.splitlines()
-    assert [line.split()[0] for line in lines] == [
-        "district",
-        "client",
-        "account",
-        "disp",
-        "card",
-        "loan",
-        "order",
-        "trans",
+    assert [tuple(line.split()[:2]) for line in lines] == [
+        ("berka", "district"),
+        ("berka", "client"),
+        ("berka", "account"),
+        ("berka", "disp"),
+        ("berka", "card"),
+        ("berka", "loan"),
+        ("berka", "order"),
+        ("berka", "trans"),
+        ("nbu", "exchange_rates"),
+        ("nbu", "key_rates"),
     ]
-    assert lines[-1].split()[1] == "incremental"
-    assert "деньги: amount, balance" in lines[-1]
+    trans = next(line for line in lines if line.split()[1] == "trans")
+    assert trans.split()[2] == "incremental"
+    assert "суммы: amount, balance" in trans
 
 
 @pytest.mark.usefixtures("no_postgres")

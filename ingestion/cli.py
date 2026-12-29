@@ -25,6 +25,7 @@ from ingestion.journal import read_watermark
 from ingestion.lake import open_lake
 from ingestion.log import configure_logging
 from ingestion.models import TableSpec, Window
+from ingestion.nbu import run_nbu_load
 from ingestion.reconcile import compare_counts, lake_counts, source_counts
 from ingestion.registry import load_registry
 from ingestion.runner import run_load
@@ -62,11 +63,19 @@ def _settings() -> Settings:
     return settings
 
 
-def _select(names: list[str] | None) -> list[TableSpec]:
+# Источники-API: у них нет схемы Postgres для check и SQL-стороны для
+# reconcile. Остальные источники реестра — таблицы Postgres.
+API_SOURCES: Final = frozenset({"nbu"})
+
+
+def _select(names: list[str] | None, *, api: bool | None = None) -> list[TableSpec]:
+    """Таблицы реестра; api=True — только API-источники, False — только Postgres."""
     try:
         specs = list(load_registry())
     except IngestionError as exc:
         _fail(str(exc), EXIT_FATAL)
+    if api is not None:
+        specs = [s for s in specs if (s.source in API_SOURCES) is api]
     if not names:
         return specs
     known = {s.table for s in specs}
@@ -81,8 +90,9 @@ def _select(names: list[str] | None) -> list[TableSpec]:
 def tables() -> None:
     """Показать реестр таблиц. Ничего не подключает."""
     for spec in _select(None):
-        money = f"  деньги: {', '.join(spec.money_columns)}" if spec.money_columns else ""
-        typer.echo(f"{spec.table:<10} {spec.mode:<12} {len(spec.columns):>2} колонок{money}")
+        sums = f"  суммы: {', '.join(spec.money_columns)}" if spec.money_columns else ""
+        head = f"{spec.source:<6} {spec.table:<15} {spec.mode:<12}"
+        typer.echo(f"{head} {len(spec.columns):>2} колонок{sums}")
 
 
 @app.command()
@@ -93,7 +103,7 @@ def check(table: TablesOption = None) -> None:
     показывает все сразу.
     """
     settings = _settings()
-    specs = _select(table)
+    specs = _select(table, api=False)
     problems = 0
     try:
         with psycopg.connect(settings.source.conninfo(), autocommit=True) as conn:
@@ -119,6 +129,9 @@ def load(
     table: TablesOption = None,
     backfill_from: DateOption = None,
     backfill_to: DateOption = None,
+    source: Annotated[
+        str | None, typer.Option(help="nbu — API НБУ; по умолчанию — таблицы Postgres (berka).")
+    ] = None,
 ) -> None:
     """Загрузить таблицы одним запуском. В stdout — run_id.
 
@@ -136,10 +149,15 @@ def load(
             )
         except ValidationError as exc:
             _fail(f"окно backfill: {exc.errors()[0]['msg']}", EXIT_USAGE)
+    if source is not None and source not in API_SOURCES:
+        _fail(
+            f"--source: известны {', '.join(sorted(API_SOURCES))}; без флага — Postgres", EXIT_USAGE
+        )
     settings = _settings()
-    specs = _select(table)
+    specs = _select(table, api=source is not None)
+    loader = run_nbu_load if source == "nbu" else run_load
     try:
-        run_id = run_load(
+        run_id = loader(
             settings,
             specs,
             backfill=backfill,
@@ -163,7 +181,7 @@ def reconcile(table: TablesOption = None, since: DateOption = None) -> None:
     по водяной знак включительно. Расхождение — код 1 и команда бэкфилла.
     """
     settings = _settings()
-    specs = [s for s in _select(table) if s.watermark_column is not None]
+    specs = [s for s in _select(table, api=False) if s.watermark_column is not None]
     if not specs:
         _fail("сверка по датам — только для incremental-таблиц (с колонкой даты)", EXIT_USAGE)
     lake = open_lake(settings.lake)

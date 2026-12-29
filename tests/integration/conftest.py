@@ -151,3 +151,22 @@ def lake_prefix(admin_lake: fs.S3FileSystem) -> Iterator[str]:
     finally:
         if admin_lake.get_file_info(prefix).type != fs.FileType.NotFound:
             admin_lake.delete_dir(prefix)
+
+
+@pytest.fixture
+def test_source(admin_conn: psycopg.Connection) -> Iterator[str]:
+    """Имя источника для журнала. После теста — удаление его строк."""
+    name = f"test_{uuid.uuid4().hex[:8]}"
+    try:
+        yield name
+    finally:
+        runs = "select run_id from meta.ingestion_run where source_name = %s"
+        with admin_conn.transaction():
+            for table in ("ingestion_file", "ingestion_table_load"):
+                admin_conn.execute(f"delete from meta.{table} where run_id in ({runs})", (name,))
+            admin_conn.execute("delete from meta.ingestion_run where source_name = %s", (name,))
+
+
+@pytest.fixture
+def key_prefix(lake_prefix: str) -> str:
+    return lake_prefix.split("/", 1)[1] + "/"

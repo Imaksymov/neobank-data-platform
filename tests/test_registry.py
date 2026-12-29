@@ -29,17 +29,19 @@ def write(tmp_path: Path, text: str) -> Path:
 
 def test_real_registry_loads() -> None:
     specs = load_registry()
-    assert [s.table for s in specs] == [
-        "district",
-        "client",
-        "account",
-        "disp",
-        "card",
-        "loan",
-        "order",
-        "trans",
+    assert [(s.source, s.table) for s in specs] == [
+        ("berka", "district"),
+        ("berka", "client"),
+        ("berka", "account"),
+        ("berka", "disp"),
+        ("berka", "card"),
+        ("berka", "loan"),
+        ("berka", "order"),
+        ("berka", "trans"),
+        ("nbu", "exchange_rates"),
+        ("nbu", "key_rates"),
     ]
-    assert sum(len(s.columns) for s in specs) == 54
+    assert sum(len(s.columns) for s in specs if s.source == "berka") == 54
 
 
 def test_real_registry_has_no_pii() -> None:
@@ -47,19 +49,29 @@ def test_real_registry_has_no_pii() -> None:
     assert "client_pii" not in {s.table for s in load_registry()}
 
 
-def test_only_trans_is_incremental() -> None:
-    modes = {s.table: s.mode for s in load_registry()}
+def test_only_trans_is_incremental_in_berka() -> None:
+    modes = {s.table: s.mode for s in load_registry() if s.source == "berka"}
     assert [t for t, m in modes.items() if m is LoadMode.INCREMENTAL] == ["trans"]
 
 
+def test_api_tables_are_incremental_by_date() -> None:
+    # У API нет «всей таблицы»: окно — диапазон дат (спецификация, раздел 16).
+    for spec in load_registry():
+        if spec.source == "nbu":
+            assert spec.mode is LoadMode.INCREMENTAL
+            assert spec.watermark_column is not None
+
+
 def test_money_is_never_float_in_registry() -> None:
-    # Урок недели 4: деньги — только decimal(12,2), как в источнике.
+    # Урок недели 4: суммируемые колонки — только decimal; деньги berka —
+    # decimal(12,2), как в источнике.
     for spec in load_registry():
         by_name = {c.name: c for c in spec.columns}
         for name in spec.money_columns:
             column = by_name[name]
             assert column.type is ColumnType.DECIMAL
-            assert (column.precision, column.scale) == (12, 2)
+            if spec.source == "berka":
+                assert (column.precision, column.scale) == (12, 2)
 
 
 # --- испорченные варианты -------------------------------------------------

@@ -145,3 +145,56 @@ columns = [
   { name = "bank", type = "string", nullable = true },
   { name = "account", type = "string", nullable = true },
 ]
+
+# ----------------------------------------------------------------------
+# Источник nbu — API НБУ (неделя 6). Имена колонок — поля ответа API:
+# raw зеркалит источник, переименование — работа staging.
+#
+# Типы — по фактическим данным за всю загружаемую историю, а не по
+# выборке: курс до 8 знаков после запятой (IRR, 0.00064796 — 1 099 строк
+# за 5 лет) и до 6 целых цифр (золото, 109 260.37) -> decimal(18, 8);
+# ставка до 2 знаков -> decimal(9, 4). Первая версия, decimal(18, 7) по
+# данным одного дня, упала на настоящем бэкфилле — см. AF-007. JSON разбирается с parse_float=Decimal:
+# через float курс 0.0000898 уже не был бы точным. Больше знаков в
+# ответе — явная ошибка, а не округление.
+#
+# money_columns здесь — суммируемые колонки сверки, не деньги: курс и
+# ставка проверяются так же, как суммы trans.
+#
+# Выходные API заполняет сам (курс пятницы на субботу и воскресенье),
+# поэтому LVCF-заполнения из плана недели 6 в загрузке нет и не нужно.
+
+[[tables]]
+source = "nbu"
+table = "exchange_rates"
+mode = "incremental"
+primary_key = ["exchangedate", "cc"]
+watermark_column = "exchangedate"
+money_columns = ["rate"]
+columns = [
+  { name = "exchangedate", type = "date", nullable = false },
+  { name = "r030", type = "int32", nullable = false },
+  { name = "cc", type = "string", nullable = false },
+  { name = "txt", type = "string", nullable = false },
+  { name = "rate", type = "decimal", precision = 18, scale = 8, nullable = false },
+  { name = "special", type = "string", nullable = true },
+]
+
+[[tables]]
+source = "nbu"
+table = "key_rates"
+mode = "incremental"
+primary_key = ["dt", "id_api"]
+watermark_column = "dt"
+money_columns = ["value"]
+columns = [
+  { name = "dt", type = "date", nullable = false },
+  { name = "id_api", type = "string", nullable = false },
+  { name = "txt", type = "string", nullable = false },
+  { name = "txten", type = "string", nullable = false },
+  { name = "leveli", type = "int32", nullable = false },
+  { name = "parent", type = "string", nullable = false },
+  { name = "freq", type = "string", nullable = false },
+  { name = "tzep", type = "string", nullable = false },
+  { name = "value", type = "decimal", precision = 9, scale = 4, nullable = false },
+]

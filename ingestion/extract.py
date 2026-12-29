@@ -65,8 +65,19 @@ def snapshot(conn: psycopg.Connection) -> Iterator[psycopg.Connection]:
     try:
         with conn.transaction():
             yield conn
+    except psycopg.OperationalError as exc:
+        # Соединение умерло, пока блок уже падал с другой ошибкой: ROLLBACK
+        # при выходе даёт «connection is lost» и подменил бы исходную
+        # ошибку — например, SourceUnavailableError, которую ядро протокола
+        # уже записало в журнал. Наружу уходит исходная.
+        original = exc.__context__
+        if conn.broken and original is not None:
+            original.__suppress_context__ = True
+            raise original from original.__cause__
+        raise
     finally:
-        conn.isolation_level, conn.read_only = previous
+        if not conn.broken:
+            conn.isolation_level, conn.read_only = previous
 
 
 def rows_to_batch(rows: Sequence[tuple[Any, ...]], schema: pa.Schema, table: str) -> pa.RecordBatch:
