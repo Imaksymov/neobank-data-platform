@@ -78,20 +78,6 @@ TRANS_ROWS = [
 
 
 @pytest.fixture
-def test_source(admin_conn: psycopg.Connection) -> Iterator[str]:
-    """Имя источника для журнала. После теста — удаление его строк."""
-    name = f"test_{uuid.uuid4().hex[:8]}"
-    try:
-        yield name
-    finally:
-        runs = "select run_id from meta.ingestion_run where source_name = %s"
-        with admin_conn.transaction():
-            for table in ("ingestion_file", "ingestion_table_load"):
-                admin_conn.execute(f"delete from meta.{table} where run_id in ({runs})", (name,))
-            admin_conn.execute("delete from meta.ingestion_run where source_name = %s", (name,))
-
-
-@pytest.fixture
 def source_copy(
     admin_conn: psycopg.Connection,
     disposable_schema: str,
@@ -126,11 +112,6 @@ def source_copy(
 def specs(test_source: str) -> list[TableSpec]:
     by_table = {s.table: s for s in load_registry()}
     return [by_table[t].model_copy(update={"source": test_source}) for t in ("district", "trans")]
-
-
-@pytest.fixture
-def key_prefix(lake_prefix: str) -> str:
-    return lake_prefix.split("/", 1)[1] + "/"
 
 
 def run(settings: Settings, specs: list[TableSpec], key_prefix: str) -> uuid.UUID:

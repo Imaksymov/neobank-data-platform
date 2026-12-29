@@ -100,6 +100,23 @@ class LoaderSettings(BaseSettings):
     )
 
 
+class NbuSettings(BaseSettings):
+    """API НБУ (неделя 6). Публичный, без ключа."""
+
+    model_config = _SETTINGS_CONFIG
+
+    base_url: str = Field(
+        default="https://bank.gov.ua/NBUStatService/v1/statdirectory",
+        validation_alias="NBU_BASE_URL",
+    )
+    # Параллельных запросов при бэкфилле: быстрее последовательных и
+    # вежливо к чужому серверу — у НБУ нет документированного лимита.
+    concurrency: int = Field(default=4, gt=0, le=16, validation_alias="NBU_CONCURRENCY")
+    timeout_seconds: float = Field(default=30.0, gt=0, validation_alias="NBU_TIMEOUT_SECONDS")
+    # Глубина истории при пустом состоянии: у API нет «начала таблицы».
+    history_years: int = Field(default=5, gt=0, validation_alias="NBU_HISTORY_YEARS")
+
+
 class Settings(BaseModel):
     """Вся конфигурация, неизменяемая после загрузки."""
 
@@ -108,6 +125,7 @@ class Settings(BaseModel):
     source: SourceDbSettings
     lake: LakeSettings
     loader: LoaderSettings
+    nbu: NbuSettings
 
 
 def load_settings() -> Settings:
@@ -116,4 +134,5 @@ def load_settings() -> Settings:
         source=SourceDbSettings(),
         lake=LakeSettings(),
         loader=LoaderSettings(),
+        nbu=NbuSettings(),
     )
