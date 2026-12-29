@@ -58,6 +58,7 @@ from ingestion.journal import (
     register_run,
     start_table,
     try_lock_source,
+    unlock_source,
 )
 from ingestion.lake import open_lake
 from ingestion.log import bind_run, get_logger, new_run_id
@@ -232,7 +233,6 @@ def execute_run(
         raise ConfigError(message)
     source = sources.pop()
     load_date = load_date or datetime.now(UTC).date()
-    log = get_logger()
     # Контекст лога — с чистого листа: до регистрации run_id ещё нет, и без
     # очистки строки о блокировке и зачистке несли бы run_id прошлого запуска
     # в этом процессе (оркестраторы переиспользуют рабочие процессы).
@@ -251,71 +251,104 @@ def execute_run(
         if not try_lock_source(meta, source):
             message = f"источник {source} уже грузит другой запуск"
             raise LockNotAcquiredError(message)
-        stale = abandon_stale_runs(meta, source)
-        if stale:
-            log.warning("stale_runs_abandoned", runs=[str(r) for r in stale])
-
-        with open_extractor(specs) as extractor:
-            plans = {
-                spec.table: _with_earliest(
-                    plan_window(
-                        spec,
-                        load_date=load_date,
-                        watermark=read_watermark(meta, source, spec.table),
-                        lookback_days=settings.loader.lookback_days,
-                        backfill=backfill,
-                    ),
-                    earliest,
-                )
-                for spec in specs
-            }
-
-            run_id = new_run_id()
-            bind_run(run_id, source)
-            register_run(meta, run_id, source, triggered_by, code_version())
-            log.info(
-                "run_registered",
-                load_date=str(load_date),
-                plans={t: f"{m} {w.start}..{w.end}" for t, (m, w) in plans.items()},
+        try:
+            return _locked_run(
+                settings,
+                specs,
+                open_extractor,
+                meta,
+                source,
+                triggered_by=triggered_by,
+                key_prefix=key_prefix,
+                load_date=load_date,
+                backfill=backfill,
+                earliest=earliest,
             )
+        finally:
+            if not meta.broken:
+                unlock_source(meta, source)
 
-            try:
-                lake = open_lake(settings.lake)
-                for spec in specs:
-                    _load_table(
-                        extractor,
-                        meta,
-                        lake,
-                        settings,
-                        spec,
-                        plans[spec.table],
-                        run_id,
-                        load_date,
-                        key_prefix,
-                    )
-                commit_run(meta, run_id, [s.table for s in specs])
-            except BaseException as exc:
-                # BaseException: и Ctrl+C должен оставить failed, а не running.
-                # Обрыв источника — в классе нашей иерархии и в журнале, и
-                # наружу: класс ошибки на дашборде отвечает «можно ли
-                # повторить», а OperationalError из psycopg на это не отвечает.
-                recorded: BaseException = (
-                    SourceUnavailableError(f"Postgres: {exc}")
-                    if isinstance(exc, psycopg.OperationalError)
-                    else exc
+
+def _locked_run(
+    settings: Settings,
+    specs: Sequence[TableSpec],
+    open_extractor: OpenExtractor,
+    meta: psycopg.Connection,
+    source: str,
+    *,
+    triggered_by: Trigger,
+    key_prefix: str,
+    load_date: date,
+    backfill: Window | None,
+    earliest: date | None,
+) -> UUID:
+    """Тело запуска под блокировкой источника."""
+    log = get_logger()
+    stale = abandon_stale_runs(meta, source)
+    if stale:
+        log.warning("stale_runs_abandoned", runs=[str(r) for r in stale])
+
+    with open_extractor(specs) as extractor:
+        plans = {
+            spec.table: _with_earliest(
+                plan_window(
+                    spec,
+                    load_date=load_date,
+                    watermark=read_watermark(meta, source, spec.table),
+                    lookback_days=settings.loader.lookback_days,
+                    backfill=backfill,
+                ),
+                earliest,
+            )
+            for spec in specs
+        }
+
+        run_id = new_run_id()
+        bind_run(run_id, source)
+        register_run(meta, run_id, source, triggered_by, code_version())
+        log.info(
+            "run_registered",
+            load_date=str(load_date),
+            plans={t: f"{m} {w.start}..{w.end}" for t, (m, w) in plans.items()},
+        )
+
+        try:
+            lake = open_lake(settings.lake)
+            for spec in specs:
+                _load_table(
+                    extractor,
+                    meta,
+                    lake,
+                    settings,
+                    spec,
+                    plans[spec.table],
+                    run_id,
+                    load_date,
+                    key_prefix,
                 )
-                log.error("run_failed", error_class=type(recorded).__name__, error=str(recorded))
-                try:
-                    fail_run(meta, run_id, recorded)
-                except Exception:  # исходная ошибка важнее ошибки записи в журнал
-                    # Запуск останется running; его зачистит следующий под блокировкой.
-                    log.exception("fail_run_failed")
-                if recorded is not exc:
-                    raise recorded from exc
-                raise
+            commit_run(meta, run_id, [s.table for s in specs])
+        except BaseException as exc:
+            # BaseException: и Ctrl+C должен оставить failed, а не running.
+            # Обрыв источника — в классе нашей иерархии и в журнале, и
+            # наружу: класс ошибки на дашборде отвечает «можно ли
+            # повторить», а OperationalError из psycopg на это не отвечает.
+            recorded: BaseException = (
+                SourceUnavailableError(f"Postgres: {exc}")
+                if isinstance(exc, psycopg.OperationalError)
+                else exc
+            )
+            log.error("run_failed", error_class=type(recorded).__name__, error=str(recorded))
+            try:
+                fail_run(meta, run_id, recorded)
+            except Exception:  # исходная ошибка важнее ошибки записи в журнал
+                # Запуск останется running; его зачистит следующий под блокировкой.
+                log.exception("fail_run_failed")
+            if recorded is not exc:
+                raise recorded from exc
+            raise
 
-        log.info("run_committed")
-        return run_id
+    log.info("run_committed")
+    return run_id
 
 
 def _with_earliest(plan: Plan, earliest: date | None) -> Plan:
