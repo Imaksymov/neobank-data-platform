@@ -1,0 +1,201 @@
+// Звёздная схема NeoBank (неделя 10).
+// Обоснование каждого решения — docs/data-model.md.
+// Деньги — только decimal; суффикс _czk у каждой денежной колонки.
+// Даты — календарные (date) без времени; метки времени — UTC.
+
+Project neobank_star {
+  database_type: 'DuckDB'
+  Note: 'Слой marts. Источник — staging поверх raw.berka__* и raw.nbu__*.'
+}
+
+// ───────────────────────────── Измерения ─────────────────────────────
+
+Table dim_date {
+  date_sk integer [pk, note: 'yyyymmdd; -1 — «неизвестно»']
+  calendar_date date [unique, not null]
+  year integer
+  quarter integer
+  month integer
+  iso_week integer
+  day_of_week integer [note: 'ISO: 1 — понедельник']
+  is_weekend boolean
+  is_month_end boolean
+  Note: '''
+  Согласованное измерение, играет роли: дата проводки, дата снимка,
+  дата открытия счёта, вехи кредита. Диапазон: 2020-10-01 … 2026-12-31.
+  '''
+}
+
+Table dim_district {
+  district_sk integer [pk]
+  district_id integer [unique, not null, note: 'A1']
+  district_name text [note: 'A2']
+  region text [note: 'A3']
+  inhabitants integer [note: 'A4']
+  municipalities_lt_500 integer [note: 'A5']
+  municipalities_500_1999 integer [note: 'A6']
+  municipalities_2000_9999 integer [note: 'A7']
+  municipalities_gt_10000 integer [note: 'A8']
+  cities integer [note: 'A9']
+  urban_ratio_pct decimal(5,1) [note: 'A10, неаддитивно']
+  avg_salary_czk decimal(12,2) [note: 'A11, неаддитивно']
+  unemployment_rate_y1_pct decimal(5,2) [null, note: "A12; район 69 — NULL (в источнике '?')"]
+  unemployment_rate_y2_pct decimal(5,2) [note: 'A13']
+  entrepreneurs_per_1000 integer [note: 'A14']
+  crimes_y1 integer [null, note: "A15; район 69 — NULL"]
+  crimes_y2 integer [note: 'A16']
+  Note: '''
+  SCD1. Играет две роли: client_district (через dim_client)
+  и branch_district (через dim_account / факты). Роль называется всегда.
+  '''
+}
+
+Table dim_client {
+  client_sk integer [pk, note: 'суррогатный ключ версии']
+  client_id integer [not null, note: 'устойчивый (durable) ключ клиента']
+  birth_date date [note: 'SCD0, из birth_number']
+  gender char(1) [note: "SCD0, 'M'/'F' из birth_number (+50 к месяцу)"]
+  client_district_sk integer [ref: > dim_district.district_sk, note: 'SCD2']
+  valid_from date [not null]
+  valid_to date [not null, note: "9999-12-31 у текущей версии"]
+  is_current boolean [not null]
+  Indexes {
+    (client_id, valid_from) [unique]
+  }
+  Note: '''
+  SCD2 по району. Berka истории не содержит: сейчас у каждого клиента
+  одна версия, valid_from = дата открытия его первого счёта.
+  Реальные версии появятся с CDC (неделя 39). PII (client_pii) сюда не попадает.
+  '''
+}
+
+Table dim_product {
+  product_sk integer [pk]
+  product_code text [unique, not null]
+  product_family text [not null, note: "'account' | 'card' | 'loan'"]
+  product_name text
+  Note: '''
+  Каталог продуктов: 3 варианта текущего счёта (account.frequency:
+  POPLATEK MESICNE / TYDNE / PO OBRATU), 3 типа карт (junior/classic/gold),
+  кредит. Статический справочник (seed).
+  '''
+}
+
+Table dim_account {
+  account_sk integer [pk]
+  account_id integer [unique, not null]
+  product_sk integer [ref: > dim_product.product_sk, note: 'вариант счёта']
+  branch_district_sk integer [ref: > dim_district.district_sk, note: 'account.district_id — отделение']
+  open_date_sk integer [ref: > dim_date.date_sk]
+  card_type text [null, note: 'карта владельца: junior/classic/gold или NULL; максимум одна']
+  card_issued_date date [null]
+  has_loan boolean [not null]
+  holders_count integer [not null, note: '1 или 2 (с распорядителем)']
+  Note: 'SCD1. Источник изменений (закрытие, смена отделения) появится только с CDC.'
+}
+
+Table dim_currency {
+  currency_sk integer [pk]
+  currency_code char(3) [unique, not null, note: 'ISO 4217: CZK, UAH, USD…']
+  currency_numeric_code integer [note: 'r030 из НБУ']
+  currency_name text
+  Note: '''
+  Все деньги Berka — CZK. Курсы НБУ (UAH за единицу) в фактах не хранятся:
+  пересчёт в UAH — отдельной витриной по курсу на дату проводки.
+  '''
+}
+
+Table dim_transaction_type {
+  transaction_type_sk integer [pk]
+  direction text [not null, note: "'in' | 'out'; PRIJEM → in, VYDAJ и VYBER → out"]
+  source_type text [not null, note: 'trans.type как в источнике']
+  operation text [null, note: 'trans.operation']
+  k_symbol text [null, note: 'trans.k_symbol']
+  description text
+  Indexes {
+    (source_type, operation, k_symbol) [unique]
+  }
+  Note: 'Junk-измерение: только реально встречающиеся комбинации (в данных — 15).'
+}
+
+Table bridge_client_account {
+  client_id integer [not null, note: 'устойчивый ключ; версия dim_client берётся по дате события']
+  account_sk integer [not null, ref: > dim_account.account_sk]
+  holder_role text [not null, note: "'OWNER' | 'DISPONENT'"]
+  allocation_weight decimal(3,2) [not null, note: 'OWNER = 1.00, DISPONENT = 0.00']
+  Indexes {
+    (client_id, account_sk) [pk]
+  }
+  Note: '''
+  Многие-ко-многим из disp. Сумма весов по счёту = 1.00 (тест).
+  Метрика «деньги клиента» = сумма(мера × allocation_weight).
+  Метрика «счета, к которым у клиента есть доступ» — без весов, по роли.
+  '''
+}
+
+// ─────────────────────────────── Факты ───────────────────────────────
+
+Table fct_transaction {
+  trans_id integer [pk, note: 'вырожденное измерение']
+  transaction_date_sk integer [not null, ref: > dim_date.date_sk]
+  account_sk integer [not null, ref: > dim_account.account_sk]
+  product_sk integer [not null, ref: > dim_product.product_sk]
+  branch_district_sk integer [not null, ref: > dim_district.district_sk]
+  transaction_type_sk integer [not null, ref: > dim_transaction_type.transaction_type_sk]
+  currency_sk integer [not null, ref: > dim_currency.currency_sk]
+  counterparty_bank char(2) [null, note: 'вырожденное']
+  counterparty_account text [null, note: 'вырожденное']
+  amount_czk decimal(14,2) [not null, note: 'аддитивно; всегда ≥ 0, как в источнике']
+  signed_amount_czk decimal(14,2) [not null, note: 'аддитивно; приход +, расход −']
+  balance_after_czk decimal(14,2) [not null, note: 'НЕ суммировать: только для сверки с остатками']
+  Note: '''
+  Transaction fact. Зерно: одна строка — одна проводка trans_id.
+  Клиент — только через bridge_client_account (совместные счета).
+  '''
+}
+
+Table fct_account_balance_daily {
+  account_sk integer [not null, ref: > dim_account.account_sk]
+  snapshot_date_sk integer [not null, ref: > dim_date.date_sk]
+  product_sk integer [not null, ref: > dim_product.product_sk]
+  branch_district_sk integer [not null, ref: > dim_district.district_sk]
+  currency_sk integer [not null, ref: > dim_currency.currency_sk]
+  eod_balance_czk decimal(14,2) [not null, note: 'полуаддитивно: не суммировать по времени']
+  inflow_czk decimal(14,2) [not null, note: 'аддитивно; 0 в день без движений']
+  outflow_czk decimal(14,2) [not null, note: 'аддитивно; ≥ 0']
+  transaction_count integer [not null, note: 'аддитивно']
+  has_movement boolean [not null]
+  Indexes {
+    (account_sk, snapshot_date_sk) [pk]
+  }
+  Note: '''
+  Periodic snapshot, плотный. Зерно: один счёт на один календарный день,
+  от даты открытия счёта до даты конца данных включительно.
+  В день без движений eod_balance переносится с предыдущего дня.
+  '''
+}
+
+Table fct_loan_lifecycle {
+  loan_id integer [pk, note: 'вырожденное']
+  account_sk integer [not null, ref: > dim_account.account_sk]
+  product_sk integer [not null, ref: > dim_product.product_sk]
+  branch_district_sk integer [not null, ref: > dim_district.district_sk]
+  currency_sk integer [not null, ref: > dim_currency.currency_sk]
+  granted_date_sk integer [not null, ref: > dim_date.date_sk]
+  planned_end_date_sk integer [not null, ref: > dim_date.date_sk, note: 'дата выдачи + duration месяцев']
+  first_payment_date_sk integer [ref: > dim_date.date_sk, note: 'первая проводка k_symbol = UVER; -1 если нет']
+  last_payment_date_sk integer [ref: > dim_date.date_sk]
+  closed_date_sk integer [ref: > dim_date.date_sk, note: 'только для статусов A/B; -1 у действующих']
+  loan_status char(1) [not null, note: 'A/B — закрыт (без/с проблемами), C/D — действует (без/с долгом)']
+  is_closed boolean [not null]
+  is_problem boolean [not null, note: 'B или D']
+  amount_czk decimal(14,2) [not null, note: 'аддитивно по кредитам']
+  duration_months integer [not null]
+  monthly_payment_czk decimal(14,2) [not null]
+  payments_made_count integer [not null, note: 'аддитивно']
+  paid_total_czk decimal(14,2) [not null, note: 'аддитивно']
+  Note: '''
+  Accumulating snapshot. Зерно: одна строка — один кредит за всю жизнь.
+  Строка обновляется при каждой загрузке (вехи заполняются по мере наступления).
+  '''
+}
