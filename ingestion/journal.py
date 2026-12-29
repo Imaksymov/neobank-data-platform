@@ -20,7 +20,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from ingestion.models import Checksum, LoadMode, LoadResult, Status
+from ingestion.models import Checksum, LoadMode, LoadResult, Status, Window
 from ingestion.writer import WrittenFile
 
 Trigger = Literal["manual", "scheduled", "backfill"]
@@ -36,6 +36,54 @@ def _checksum_json(checksum: Checksum) -> Jsonb:
     return Jsonb(checksum.model_dump(mode="json"))
 
 
+def try_lock_source(conn: psycopg.Connection, source: str) -> bool:
+    """Сессионная advisory-блокировка источника (спецификация, раздел 11).
+
+    Держится на meta-подключении, а не на отдельном: журнал пишет та же
+    сессия, что держит блокировку (fencing). Оборвалась сессия — снята
+    блокировка, но вместе с ней пропала и возможность что-либо
+    зафиксировать: второй запуск не может работать одновременно с первым,
+    который «не заметил» потерю блокировки.
+
+    Снимается сама при закрытии соединения — в том числе при смерти
+    процесса. Отсюда точная зачистка зависших запусков без таймаутов.
+    """
+    row = conn.execute(
+        "select pg_try_advisory_lock(hashtextextended(%s, 0))", (_lock_key(source),)
+    ).fetchone()
+    return bool(row and row[0])
+
+
+def _lock_key(source: str) -> str:
+    return f"neobank.ingestion:{source}"
+
+
+def abandon_stale_runs(conn: psycopg.Connection, source: str) -> list[UUID]:
+    """Все running этого источника → failed. Вызывать только под блокировкой.
+
+    Раз блокировка у нас, любой running по источнику принадлежит мёртвому
+    процессу: живой держал бы блокировку. Одной транзакцией — таблицы и
+    запуски вместе.
+    """
+    with conn.transaction():
+        rows = conn.execute(
+            "update meta.ingestion_run set status = %s, finished_at = now(), "
+            "error_class = 'AbandonedRun', "
+            "error_message = 'процесс завершился, не зафиксировав запуск; "
+            "помечен при старте следующего запуска' "
+            "where source_name = %s and status = %s returning run_id",
+            (Status.FAILED, source, Status.RUNNING),
+        ).fetchall()
+        stale = [r[0] for r in rows]
+        if stale:
+            conn.execute(
+                "update meta.ingestion_table_load set status = %s "
+                "where run_id = any(%s) and status = %s",
+                (Status.FAILED, stale, Status.RUNNING),
+            )
+    return stale
+
+
 def register_run(
     conn: psycopg.Connection, run_id: UUID, source: str, triggered_by: Trigger, code_version: str
 ) -> None:
@@ -46,17 +94,31 @@ def register_run(
     )
 
 
+def read_watermark(conn: psycopg.Connection, source: str, table: str) -> date | None:
+    """Водяной знак — выводится из журнала, а не хранится (раздел 5).
+
+    max(window_end) успешных загрузок: поздний бэкфилл старого окна его не
+    откатит. None — таблицу ещё ни разу не фиксировали.
+    """
+    row = conn.execute(
+        "select watermark from meta.ingestion_state where source_name = %s and table_name = %s",
+        (source, table),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
 def start_table(
     conn: psycopg.Connection,
     run_id: UUID,
     table: str,
     mode: LoadMode,
-    window_end: date | None,
+    window: Window,
 ) -> None:
     conn.execute(
-        "insert into meta.ingestion_table_load (run_id, table_name, load_mode, window_end, status) "
-        "values (%s, %s, %s, %s, %s)",
-        (run_id, table, mode, window_end, Status.RUNNING),
+        "insert into meta.ingestion_table_load "
+        "(run_id, table_name, load_mode, window_start, window_end, status) "
+        "values (%s, %s, %s, %s, %s, %s)",
+        (run_id, table, mode, window.start, window.end, Status.RUNNING),
     )
 
 

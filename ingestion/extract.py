@@ -18,7 +18,6 @@
 
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from datetime import date
 from typing import Any
 
 import psycopg
@@ -26,23 +25,27 @@ import pyarrow as pa
 from psycopg import sql
 
 from ingestion.errors import SchemaMismatchError
-from ingestion.models import TableSpec
+from ingestion.models import TableSpec, Window
 
 
-def window_filter(spec: TableSpec, window_end: date | None) -> sql.Composable:
+def window_filter(spec: TableSpec, window: Window) -> sql.Composable:
     """Условие окна — одно и то же для извлечения и контрольных сумм.
 
-    Пока только правая граница (включительно): backfill недели 4.
-    Левая граница и lookback — неделя 5.
+    Обе границы включительно: нижняя перечитывается намеренно (lookback),
+    перекрытие гасит дедупликация в staging (спецификация, раздел 8).
     """
-    if window_end is None:
+    if window.start is None and window.end is None:
         return sql.SQL("true")
     if spec.watermark_column is None:
         message = f"{spec.table}: окно без watermark_column"
         raise ValueError(message)
-    return sql.SQL("{} <= {}").format(
-        sql.Identifier(spec.watermark_column), sql.Literal(window_end)
-    )
+    column = sql.Identifier(spec.watermark_column)
+    bounds: list[sql.Composable] = []
+    if window.start is not None:
+        bounds.append(sql.SQL("{} >= {}").format(column, sql.Literal(window.start)))
+    if window.end is not None:
+        bounds.append(sql.SQL("{} <= {}").format(column, sql.Literal(window.end)))
+    return sql.SQL(" and ").join(bounds)
 
 
 @contextmanager
@@ -98,7 +101,7 @@ def extract_batches(
     db_schema: str,
     spec: TableSpec,
     chunk_size: int,
-    window_end: date | None = None,
+    window: Window | None = None,
 ) -> Iterator[pa.RecordBatch]:
     """Вся таблица чанками. Вызывать внутри snapshot(conn).
 
@@ -114,7 +117,7 @@ def extract_batches(
     query = sql.SQL("select {columns} from {table} where {window} order by {key}").format(
         columns=sql.SQL(", ").join(sql.Identifier(c.name) for c in spec.columns),
         table=sql.Identifier(db_schema, spec.table),
-        window=window_filter(spec, window_end),
+        window=window_filter(spec, window or Window()),
         key=sql.SQL(", ").join(sql.Identifier(k) for k in spec.primary_key),
     )
     schema = spec.arrow_schema()

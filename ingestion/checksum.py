@@ -23,7 +23,7 @@ import pyarrow.compute as pc
 from psycopg import sql
 
 from ingestion.extract import window_filter
-from ingestion.models import Checksum, TableSpec
+from ingestion.models import Checksum, TableSpec, Window
 
 
 def _quantize(value: Decimal | None, scale: int) -> Decimal:
@@ -41,7 +41,7 @@ def _scales(spec: TableSpec) -> dict[str, int]:
 
 
 def source_checksum(
-    conn: psycopg.Connection, db_schema: str, spec: TableSpec, window_end: date | None
+    conn: psycopg.Connection, db_schema: str, spec: TableSpec, window: Window
 ) -> Checksum:
     """Посчитано Postgres. Вызывать внутри того же snapshot, что и извлечение."""
     scales = _scales(spec)
@@ -56,7 +56,7 @@ def source_checksum(
     query = sql.SQL("select {} from {} where {}").format(
         sql.SQL(", ").join(parts),
         sql.Identifier(db_schema, spec.table),
-        window_filter(spec, window_end),
+        window_filter(spec, window),
     )
     row = conn.execute(query).fetchone()
     assert row is not None  # агрегат без group by всегда возвращает строку

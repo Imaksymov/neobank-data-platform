@@ -3,7 +3,7 @@
 Коды выхода — интерфейс для оркестратора (неделя 29): он не читает
 логи, он смотрит на код выхода.
 
-    0   запуск зафиксирован
+    0   запуск зафиксирован (reconcile: расхождений нет)
     75  RetriableError — временный отказ, можно повторить (EX_TEMPFAIL)
     1   FatalError или непонятная ошибка — не повторять, нужен человек
     2   неверные аргументы
@@ -12,6 +12,7 @@
 получает чистый run_id.
 """
 
+from datetime import datetime
 from typing import Annotated, Final, NoReturn
 
 import psycopg
@@ -20,8 +21,11 @@ from pydantic import ValidationError
 
 from ingestion.config import Settings, load_settings
 from ingestion.errors import FatalError, IngestionError, RetriableError
+from ingestion.journal import read_watermark
+from ingestion.lake import open_lake
 from ingestion.log import configure_logging
-from ingestion.models import TableSpec
+from ingestion.models import TableSpec, Window
+from ingestion.reconcile import compare_counts, lake_counts, source_counts
 from ingestion.registry import load_registry
 from ingestion.runner import run_load
 from ingestion.schema_check import check_source_schema
@@ -107,15 +111,94 @@ def check(table: TablesOption = None) -> None:
         _fail(f"расхождений: {problems}", EXIT_FATAL)
 
 
+DateOption = Annotated[datetime | None, typer.Option(formats=["%Y-%m-%d"])]
+
+
 @app.command()
-def load(table: TablesOption = None) -> None:
-    """Загрузить таблицы одним запуском. В stdout — run_id."""
+def load(
+    table: TablesOption = None,
+    backfill_from: DateOption = None,
+    backfill_to: DateOption = None,
+) -> None:
+    """Загрузить таблицы одним запуском. В stdout — run_id.
+
+    Без --backfill-*: incremental-таблицы — от водяного знака с lookback.
+    С --backfill-to [и --backfill-from]: явное окно, только для
+    incremental-таблиц (-t trans). Водяной знак назад не откатывается.
+    """
+    backfill = None
+    if backfill_from is not None and backfill_to is None:
+        _fail("--backfill-from без --backfill-to: правая граница окна обязательна", EXIT_USAGE)
+    if backfill_to is not None:
+        try:
+            backfill = Window(
+                start=backfill_from.date() if backfill_from else None, end=backfill_to.date()
+            )
+        except ValidationError as exc:
+            _fail(f"окно backfill: {exc.errors()[0]['msg']}", EXIT_USAGE)
     settings = _settings()
     specs = _select(table)
     try:
-        run_id = run_load(settings, specs)
+        run_id = run_load(
+            settings,
+            specs,
+            backfill=backfill,
+            triggered_by="backfill" if backfill else "manual",
+        )
     except RetriableError as exc:
         _fail(f"{type(exc).__name__}: {exc} — можно повторить", EXIT_RETRIABLE)
     except FatalError as exc:
         _fail(f"{type(exc).__name__}: {exc} — нужен разбор, не повторять", EXIT_FATAL)
     typer.echo(run_id)
+
+
+_MAX_SHOWN = 20
+
+
+@app.command()
+def reconcile(table: TablesOption = None, since: DateOption = None) -> None:
+    """Сверить источник и озеро по датам — страховка от опозданий сильнее lookback.
+
+    Для incremental-таблиц сравнивает число различных ключей на каждую дату
+    по водяной знак включительно. Расхождение — код 1 и команда бэкфилла.
+    """
+    settings = _settings()
+    specs = [s for s in _select(table) if s.watermark_column is not None]
+    if not specs:
+        _fail("сверка по датам — только для incremental-таблиц (с колонкой даты)", EXIT_USAGE)
+    lake = open_lake(settings.lake)
+    mismatched = 0
+    try:
+        with (
+            psycopg.connect(settings.source.conninfo(), autocommit=True) as src,
+            psycopg.connect(settings.source.conninfo(), autocommit=True) as meta,
+        ):
+            for spec in specs:
+                mark = read_watermark(meta, spec.source, spec.table)
+                if mark is None:
+                    typer.echo(f"– {spec.table}: ещё ни разу не зафиксирована, сверять нечего")
+                    continue
+                window = Window(start=since.date() if since else None, end=mark)
+                diff = compare_counts(
+                    source_counts(src, settings.source.db_schema, spec, window),
+                    lake_counts(meta, lake, settings.lake.bucket, spec, window),
+                )
+                if not diff:
+                    typer.echo(f"✓ {spec.table}: по {mark} включительно совпадает")
+                    continue
+                mismatched += 1
+                typer.echo(f"✗ {spec.table}: расхождений по датам — {len(diff)}")
+                for d in diff[:_MAX_SHOWN]:
+                    typer.echo(f"    {d.day}: источник {d.source_keys}, озеро {d.lake_keys}")
+                if len(diff) > _MAX_SHOWN:
+                    typer.echo(f"    … и ещё {len(diff) - _MAX_SHOWN}")
+                typer.echo(
+                    f"  досыпать: neobank-ingest load -t {spec.table} "
+                    f"--backfill-from {diff[0].day} --backfill-to {diff[-1].day}"
+                )
+    except psycopg.OperationalError as exc:
+        _fail(f"Postgres недоступен: {exc}", EXIT_RETRIABLE)
+    except OSError as exc:
+        _fail(f"MinIO недоступен: {exc}", EXIT_RETRIABLE)
+    if mismatched:
+        _fail(f"таблиц с расхождениями: {mismatched}", EXIT_FATAL)

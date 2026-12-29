@@ -180,6 +180,26 @@ class TableSpec(BaseModel):
         return pa.schema([c.to_arrow() for c in self.columns])
 
 
+class Window(BaseModel):
+    """Окно дат загрузки, обе границы включительно.
+
+    None — граница отсутствует: Window() — вся таблица (full), Window(end=…)
+    — вся история по дату (первый backfill). Спецификация, раздел 8.
+    """
+
+    model_config = _FROZEN
+
+    start: date | None = None
+    end: date | None = None
+
+    @model_validator(mode="after")
+    def _ordered(self) -> Self:
+        if self.start is not None and self.end is not None and self.start > self.end:
+            message = f"окно: start {self.start} позже end {self.end}"
+            raise ValueError(message)
+        return self
+
+
 class Checksum(BaseModel):
     """Контрольные суммы одной стороны сверки.
 
