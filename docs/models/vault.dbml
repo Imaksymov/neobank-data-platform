@@ -1,0 +1,343 @@
+// Data Vault 2.0 для NeoBank (неделя 11). Статус: проект, не строится
+// (ADR-002). Обоснование — docs/adr/002-star-vs-vault.md.
+//
+// Соглашения
+// - *_hk     char(64): sha256 (hex, нижний регистр) от бизнес-ключа.
+// - hashdiff char(64): sha256 от описательных колонок сателлита.
+// - Канонизация перед хешем: каждое значение → varchar, trim, upper;
+//   NULL → '' ; разделитель '||'; decimal — с полной шкалой типа
+//   (rate decimal(18,8) → '41.12340000'), даты — ISO yyyy-mm-dd.
+//   Без канонизации '1.5' и '1.50' дают разные хеши и ложную «новую версию».
+// - load_date timestamptz (UTC) = raw._loaded_at (finished_at запуска).
+// - record_source text = raw._source_file (путь Parquet в озере):
+//   любая строка Vault прослеживается до файла и манифеста загрузки.
+// - Только вставка. Ничего не обновляется и не удаляется.
+
+// ─────────────────────────────── Хабы ────────────────────────────────
+
+Table hub_client {
+  client_hk char(64) [pk]
+  client_id integer [unique, not null, note: 'бизнес-ключ']
+  load_date timestamptz [not null]
+  record_source text [not null]
+}
+
+Table hub_account {
+  account_hk char(64) [pk]
+  account_id integer [unique, not null]
+  load_date timestamptz [not null]
+  record_source text [not null]
+}
+
+Table hub_disposition {
+  disposition_hk char(64) [pk]
+  disp_id integer [unique, not null]
+  load_date timestamptz [not null]
+  record_source text [not null]
+  Note: 'Отдельный хаб: на disp_id ссылаются карты (решение 2 ADR-002).'
+}
+
+Table hub_card {
+  card_hk char(64) [pk]
+  card_id integer [unique, not null]
+  load_date timestamptz [not null]
+  record_source text [not null]
+}
+
+Table hub_loan {
+  loan_hk char(64) [pk]
+  loan_id integer [unique, not null]
+  load_date timestamptz [not null]
+  record_source text [not null]
+}
+
+Table hub_standing_order {
+  standing_order_hk char(64) [pk]
+  order_id integer [unique, not null]
+  load_date timestamptz [not null]
+  record_source text [not null]
+}
+
+Table hub_district {
+  district_hk char(64) [pk]
+  district_id integer [unique, not null, note: 'A1']
+  load_date timestamptz [not null]
+  record_source text [not null]
+}
+
+Table hub_currency {
+  currency_hk char(64) [pk]
+  currency_code char(3) [unique, not null, note: 'cc из НБУ, ISO 4217']
+  load_date timestamptz [not null]
+  record_source text [not null]
+  Note: 'CZK для сумм Berka добавляется отсюда же: хаб общий для обоих источников.'
+}
+
+Table hub_rate_indicator {
+  rate_indicator_hk char(64) [pk]
+  id_api text [unique, not null, note: 'KEY_PolicyRate, KEY_RateOvernightCD, KEY_RateOvernightLoans']
+  load_date timestamptz [not null]
+  record_source text [not null]
+}
+
+// ─────────────────────────────── Линки ───────────────────────────────
+
+Table link_disposition {
+  disposition_link_hk char(64) [pk, note: 'sha256(disp_id||client_id||account_id)']
+  disposition_hk char(64) [not null, ref: > hub_disposition.disposition_hk]
+  client_hk char(64) [not null, ref: > hub_client.client_hk]
+  account_hk char(64) [not null, ref: > hub_account.account_hk]
+  load_date timestamptz [not null]
+  record_source text [not null]
+}
+
+Table link_card_disposition {
+  card_disposition_hk char(64) [pk]
+  card_hk char(64) [not null, ref: > hub_card.card_hk]
+  disposition_hk char(64) [not null, ref: > hub_disposition.disposition_hk]
+  load_date timestamptz [not null]
+  record_source text [not null]
+}
+
+Table link_loan_account {
+  loan_account_hk char(64) [pk]
+  loan_hk char(64) [not null, ref: > hub_loan.loan_hk]
+  account_hk char(64) [not null, ref: > hub_account.account_hk]
+  load_date timestamptz [not null]
+  record_source text [not null]
+}
+
+Table link_standing_order_account {
+  standing_order_account_hk char(64) [pk]
+  standing_order_hk char(64) [not null, ref: > hub_standing_order.standing_order_hk]
+  account_hk char(64) [not null, ref: > hub_account.account_hk]
+  load_date timestamptz [not null]
+  record_source text [not null]
+}
+
+Table link_account_branch_district {
+  account_district_hk char(64) [pk]
+  account_hk char(64) [not null, ref: > hub_account.account_hk]
+  district_hk char(64) [not null, ref: > hub_district.district_hk]
+  load_date timestamptz [not null]
+  record_source text [not null]
+  Note: 'Роль «отделение» (account.district_id).'
+}
+
+Table link_client_district {
+  client_district_hk char(64) [pk]
+  client_hk char(64) [not null, ref: > hub_client.client_hk]
+  district_hk char(64) [not null, ref: > hub_district.district_hk]
+  load_date timestamptz [not null]
+  record_source text [not null]
+  Note: '''
+  Роль «проживание». Переезд = новая строка линка (новая пара клиент–район);
+  какая пара действует сейчас — в sat_eff_client_district.
+  Из этой пары строится SCD2 dim_client.
+  '''
+}
+
+Table nhl_account_transaction {
+  trans_id integer [pk, note: 'неисторизуемый линк: проводка не меняется']
+  account_transaction_hk char(64) [unique, not null, note: 'sha256(trans_id)']
+  account_hk char(64) [not null, ref: > hub_account.account_hk]
+  transaction_date date [not null]
+  type text [not null]
+  operation text [null]
+  k_symbol text [null]
+  amount decimal(14,2) [not null]
+  balance decimal(14,2) [not null]
+  counterparty_bank char(2) [null, note: 'внешний банк — атрибут, не хаб']
+  counterparty_account text [null]
+  load_date timestamptz [not null]
+  record_source text [not null]
+  Note: '''
+  Повторная доставка той же проводки (lookback-окно загрузчика) не вставляется:
+  ключ trans_id уже есть. Это даёт дедупликацию по построению.
+  '''
+}
+
+// ───────────────────────────── Сателлиты ─────────────────────────────
+
+Table sat_client_berka {
+  client_hk char(64) [not null, ref: > hub_client.client_hk]
+  load_date timestamptz [not null]
+  hashdiff char(64) [not null]
+  birth_number char(6) [not null, note: 'как в источнике; дата рождения и пол — в Business Vault']
+  record_source text [not null]
+  Indexes { (client_hk, load_date) [pk] }
+}
+
+Table sat_eff_client_district {
+  client_district_hk char(64) [not null, ref: > link_client_district.client_district_hk]
+  load_date timestamptz [not null]
+  hashdiff char(64) [not null]
+  effective_from date [not null]
+  effective_to date [not null, note: '9999-12-31 у действующей пары']
+  is_deleted boolean [not null, note: 'пара перестала приходить из источника']
+  record_source text [not null]
+  Indexes { (client_district_hk, load_date) [pk] }
+  Note: 'Effectivity satellite: когда связь клиент–район действовала.'
+}
+
+Table sat_account_berka {
+  account_hk char(64) [not null, ref: > hub_account.account_hk]
+  load_date timestamptz [not null]
+  hashdiff char(64) [not null]
+  frequency text [not null]
+  open_date date [not null, note: 'account.date']
+  record_source text [not null]
+  Indexes { (account_hk, load_date) [pk] }
+}
+
+Table sat_disposition_berka {
+  disposition_hk char(64) [not null, ref: > hub_disposition.disposition_hk]
+  load_date timestamptz [not null]
+  hashdiff char(64) [not null]
+  disposition_type text [not null, note: 'OWNER | DISPONENT']
+  record_source text [not null]
+  Indexes { (disposition_hk, load_date) [pk] }
+}
+
+Table sat_card_berka {
+  card_hk char(64) [not null, ref: > hub_card.card_hk]
+  load_date timestamptz [not null]
+  hashdiff char(64) [not null]
+  card_type text [not null]
+  issued date [not null]
+  record_source text [not null]
+  Indexes { (card_hk, load_date) [pk] }
+}
+
+Table sat_loan_berka {
+  loan_hk char(64) [not null, ref: > hub_loan.loan_hk]
+  load_date timestamptz [not null]
+  hashdiff char(64) [not null]
+  granted_date date [not null]
+  amount decimal(14,2) [not null]
+  duration_months integer [not null]
+  monthly_payment decimal(14,2) [not null]
+  status char(1) [not null]
+  record_source text [not null]
+  Indexes { (loan_hk, load_date) [pk] }
+  Note: '''
+  Каждая смена status (C → A, C → D) — новая версия с датой загрузки.
+  Источник хранит только текущий статус; Vault накапливает историю,
+  которой в Berka нет. Это главный выигрыш Vault для кредитов.
+  '''
+}
+
+Table sat_standing_order_berka {
+  standing_order_hk char(64) [not null, ref: > hub_standing_order.standing_order_hk]
+  load_date timestamptz [not null]
+  hashdiff char(64) [not null]
+  bank_to char(2) [not null]
+  account_to text [not null]
+  amount decimal(14,2) [not null]
+  k_symbol text [null]
+  record_source text [not null]
+  Indexes { (standing_order_hk, load_date) [pk] }
+}
+
+Table sat_district_berka {
+  district_hk char(64) [not null, ref: > hub_district.district_hk]
+  load_date timestamptz [not null]
+  hashdiff char(64) [not null]
+  a2_name text
+  a3_region text
+  a4_inhabitants integer
+  a5 integer
+  a6 integer
+  a7 integer
+  a8 integer
+  a9 integer
+  a10 decimal(5,1)
+  a11 integer
+  a12 decimal(5,2) [null]
+  a13 decimal(5,2)
+  a14 integer
+  a15 integer [null]
+  a16 integer
+  record_source text [not null]
+  Indexes { (district_hk, load_date) [pk] }
+  Note: 'Raw Vault хранит значения как в источнике; переименование — в звезде.'
+}
+
+Table sat_exchange_rate_nbu {
+  currency_hk char(64) [not null, ref: > hub_currency.currency_hk]
+  exchange_date date [not null, note: 'зависимый ключ: курс — значение на дату']
+  load_date timestamptz [not null]
+  hashdiff char(64) [not null]
+  r030 integer [not null]
+  currency_name text [not null]
+  rate decimal(18,8) [not null]
+  special text [null]
+  record_source text [not null]
+  Indexes { (currency_hk, exchange_date, load_date) [pk] }
+  Note: '''
+  Сателлит с зависимым ключом (exchange_date). Если НБУ задним числом
+  исправит курс, появится новая версия с новым load_date —
+  прежний курс не теряется (аудит).
+  '''
+}
+
+Table sat_key_rate_nbu {
+  rate_indicator_hk char(64) [not null, ref: > hub_rate_indicator.rate_indicator_hk]
+  rate_date date [not null, note: 'зависимый ключ']
+  load_date timestamptz [not null]
+  hashdiff char(64) [not null]
+  txt text [not null]
+  txten text [not null]
+  leveli integer [not null]
+  parent text [not null]
+  freq text [not null]
+  tzep text [not null]
+  value decimal(9,4) [not null]
+  record_source text [not null]
+  Indexes { (rate_indicator_hk, rate_date, load_date) [pk] }
+}
+
+// ─────────────────────── Business Vault и служебные ───────────────────────
+
+Table bsat_client_derived {
+  client_hk char(64) [not null, ref: > hub_client.client_hk]
+  load_date timestamptz [not null]
+  birth_date date [not null, note: 'правило birth_number: месяц +50 у женщин, ловушка века']
+  gender char(1) [not null]
+  rule_version text [not null, note: 'версия правила — пересчёт прослеживается']
+  Indexes { (client_hk, load_date) [pk] }
+}
+
+Table bsat_account_eod_balance {
+  account_hk char(64) [not null, ref: > hub_account.account_hk]
+  balance_date date [not null]
+  load_date timestamptz [not null]
+  eod_balance decimal(14,2) [not null]
+  is_eod_ambiguous boolean [not null]
+  rule_version text [not null, note: 'правило Q1 из docs/data-model.md']
+  Indexes { (account_hk, balance_date, load_date) [pk] }
+  Note: 'Вычисленный остаток конца дня: только дни с движениями. Перенос вперёд — в звезде.'
+}
+
+Table pit_client {
+  client_hk char(64) [not null, ref: > hub_client.client_hk]
+  snapshot_date date [not null]
+  sat_client_berka_load_date timestamptz [note: 'какая версия действовала на snapshot_date']
+  sat_eff_client_district_load_date timestamptz
+  bsat_client_derived_load_date timestamptz
+  Indexes { (client_hk, snapshot_date) [pk] }
+  Note: '''
+  Point-in-time: на каждую дату — указатели на действующие версии сателлитов.
+  Превращает «найди версию на дату» в соединение по равенству.
+  '''
+}
+
+Table bridge_client_account_vault {
+  client_hk char(64) [not null, ref: > hub_client.client_hk]
+  account_hk char(64) [not null, ref: > hub_account.account_hk]
+  disposition_hk char(64) [not null, ref: > hub_disposition.disposition_hk]
+  snapshot_date date [not null]
+  disposition_type text [not null]
+  Indexes { (client_hk, account_hk, snapshot_date) [pk] }
+  Note: 'Bridge-таблица Vault: заранее пройденный путь hub → link → hub на дату.'
+}
