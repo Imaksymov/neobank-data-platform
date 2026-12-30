@@ -91,7 +91,15 @@ Table dim_account {
   card_issued_date date [null]
   has_loan boolean [not null]
   holders_count integer [not null, note: '1 или 2 (с распорядителем)']
-  Note: 'SCD1. Источник изменений (закрытие, смена отделения) появится только с CDC.'
+  has_order_household boolean [not null, note: "постоянное поручение k_symbol = 'SIPO'"]
+  has_order_loan boolean [not null, note: "'UVER'"]
+  has_order_insurance boolean [not null, note: "'POJISTNE'"]
+  has_order_leasing boolean [not null, note: "'LEASING'"]
+  standing_orders_count integer [not null, note: 'все поручения счёта, включая без k_symbol']
+  Note: '''
+  SCD1. Источник изменений (закрытие, смена отделения) появится только с CDC.
+  Признаки поручений — из berka.order (у поручений нет даты: это состояние, Q4).
+  '''
 }
 
 Table dim_currency {
@@ -129,6 +137,7 @@ Table bridge_client_account {
   Note: '''
   Многие-ко-многим из disp. Сумма весов по счёту = 1.00 (тест).
   Метрика «деньги клиента» = сумма(мера × allocation_weight).
+  Метрика «доступные средства клиента» (Q8) — сумма(мера) без весов, по всем ролям.
   Метрика «счета, к которым у клиента есть доступ» — без весов, по роли.
   '''
 }
@@ -165,13 +174,16 @@ Table fct_account_balance_daily {
   outflow_czk decimal(14,2) [not null, note: 'аддитивно; ≥ 0']
   transaction_count integer [not null, note: 'аддитивно']
   has_movement boolean [not null]
+  is_eod_ambiguous boolean [not null, note: 'последняя проводка дня не определилась однозначно (Q1)']
   Indexes {
     (account_sk, snapshot_date_sk) [pk]
   }
   Note: '''
   Periodic snapshot, плотный. Зерно: один счёт на один календарный день,
-  от даты открытия счёта до даты конца данных включительно.
+  от даты открытия счёта до водяного знака berka.trans включительно
+  (последний день, за который загрузка завершена; Q7).
   В день без движений eod_balance переносится с предыдущего дня.
+  eod_balance = balance последней проводки дня, не пересчёт из сумм (Q1).
   '''
 }
 
